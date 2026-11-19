@@ -615,7 +615,9 @@ static float arInitTotalMs   = 0;   // all of it
 // and the transform is the fallback.
 static bool arBootSelfTests = false;
 
-#if !defined(CONFIG_IDF_TARGET_ESP32C3)
+#if defined(AR_SAMPLE_RATE)
+constexpr SRate_t SAMPLE_RATE = AR_SAMPLE_RATE;   // build-time override (th_compat.h sets one for classic ESP32)
+#elif !defined(CONFIG_IDF_TARGET_ESP32C3)
 // audio source parameters and constant
 constexpr SRate_t SAMPLE_RATE = 48000;        // Base sample rate in Hz
 //constexpr SRate_t SAMPLE_RATE = 22050;        // 22.05 kHz - the old default
@@ -991,6 +993,9 @@ struct BandLayout {
 // built once, at init.
 static BandLayout lay16;
 static BandLayout lay31;
+// The RTA bands wholly below Nyquist. Below 48 kHz the top of the ISO set is not measurable:
+// those bands are not run and read as silence.
+static int arRtaMeasured = NUM_RTA_CHANNELS;
 
 // A constant-Q layout whose edges sit on a geometric grid: edge k is
 // fLow * r^k, and the centres are the geometric midpoints of consecutive
@@ -1136,7 +1141,8 @@ static volatile uint8_t arGeqPattern = 4;   // "Low Bass - 50Hz"
 // past the table: a bad number in a config file must not become a wild read.
 static inline uint8_t arGeqBandOf(int k, uint8_t patternIdx) {
   const uint8_t idx = (patternIdx < AR_BAND_PATTERN_COUNT) ? patternIdx : 4;
-  return (uint8_t)(arGeqBase[k] + arBandPatterns[idx].shift);
+  const int band = arGeqBase[k] + arBandPatterns[idx].shift;
+  return (uint8_t)((band < arRtaMeasured) ? band : arRtaMeasured - 1);   // a bar above Nyquist shows the top live band
 }
 
 // The pattern's name, for the settings page and the endpoint.
@@ -1292,7 +1298,7 @@ static void measureChainDb(float *outDb, const float *freqs, int nf, int irLen,
                            bool dcOn, bool lpfOn);
 
 static constexpr int   AR_BANK_BANDS   = 8;      // the bottom 8 ISO 266 bands
-static constexpr int   AR_BANK_DEC     = 16;     // 48 kHz -> 3 kHz
+static constexpr int   AR_BANK_DEC     = (SAMPLE_RATE + 1500) / 3000;     // 48 kHz -> 3 kHz (any rate -> ~3 kHz)
 static constexpr float AR_BANK_FS      = (float)SAMPLE_RATE / (float)AR_BANK_DEC;
 static constexpr float AR_BANK_AA_HZ   = 400.0f; // the anti-alias corner
 static constexpr int   AR_BANK_AA_SECS = 2;      // a 4th-order Butterworth = 2 biquads
@@ -1765,6 +1771,7 @@ static float rtaEnbw[AR_RTA_TOP_BANDS];      // the band's ENBW, Hz (the integra
 static float rtaEnbwImp[AR_RTA_TOP_BANDS];   // ... and the impulse response's
 static float rtaWidthHz[AR_RTA_TOP_BANDS];   // the measured -3 dB width, Hz
 static float rtaRespMs[AR_RTA_TOP_BANDS];    // the measured 63% response time, ms
+static inline int rtaTopLive() { return arRtaMeasured - AR_RTA_TOP_FIRST; }   // the top bands that are run
 static float rtaTime = 0.0f;                 // its own cost, in TIMING_UNIT_US
 static volatile bool  rtaTopReady = false;
 
@@ -1958,6 +1965,11 @@ static float rtaTopSolveScale(int k) {
 // The bands, baked.
 static void rtaTopInitCoefficients() {
   for (int k = 0; k < AR_RTA_TOP_BANDS; k++) {
+    if (k >= rtaTopLive()) {   // above Nyquist: a silent band (see arRtaMeasured)
+      memset(rtaSecCoeffs[k], 0, sizeof(rtaSecCoeffs[k]));
+      rtaEnbwImp[k] = 0.0f;
+      continue;
+    }
     rtaTopDesign(k, rtaTopSolveScale(k));
     rtaEnbwImp[k] = rtaTopEnbwByImpulse(k);
   }
@@ -2133,7 +2145,8 @@ static void rtaTopInit() {
 // c0[], so it reloads all ten of them from memory on every sample - and the
 // reloads sit on the dependency chain. In locals they stay in registers.
 static void rtaTopProcess(RtaTopBank *b, const float *in, int n, float alpha) {
-  for (int k = 0; k < AR_RTA_TOP_BANDS; k++) {
+  const int live = rtaTopLive();
+  for (int k = 0; k < live; k++) {
     const float *c0 = rtaSecCoeffs[k][0];
     const float *c1 = rtaSecCoeffs[k][1];
     const float c00 = c0[0], c01 = c0[1], c02 = c0[2], c03 = c0[3], c04 = c0[4];
@@ -2615,7 +2628,7 @@ static ArLiveSettings arSettingsBoot() {
   s.trimBand       = 0;
   for (int k = 0; k < AR_MAX_BANDS; k++) s.trimDb[k] = 0.0f;
   s.bankTauMs      = AR_BANK_TAU_DEFAULT_MS;
-  s.tempoEnabled   = true;
+  s.tempoEnabled   = AR_TEMPO_DEFAULT;
   s.tempoTolMs     = AR_TEMPO_TOL_DEFAULT_MS;
   s.tempoQuant     = AR_TEMPO_QUANT_DEFAULT;
   // DJ SET is the default: the board is built for a DJ, the set is
@@ -4009,7 +4022,11 @@ static void initBandLayout() {
   // At the RTA's top edge (22396 Hz) the filter is flat to -0.01 dB at the RTA's
   // top centre (19952 Hz) and -2.65 dB at its top edge, and the 16-band layout
   // does not touch it at all.
-  inputLpfHz = lay31.edgeHi[lay31.count - 1];
+  // Below 48 kHz the top of the RTA set can lie above Nyquist: those bands are not run,
+  // and the LPF rides the top of the highest band that is.
+  arRtaMeasured = lay31.count;
+  while (arRtaMeasured > 1 && lay31.edgeHi[arRtaMeasured - 1] >= NYQUIST_HZ) arRtaMeasured--;
+  inputLpfHz = lay31.edgeHi[arRtaMeasured - 1];
 
   bandLayoutReady = true;
 }
@@ -7868,8 +7885,8 @@ class AudioReactive : public Usermod {
           if (audioSource)
             xTaskCreateUniversal(
               #if defined(CONFIG_SOC_CPU_CORES_NUM) && CONFIG_SOC_CPU_CORES_NUM > 1
-              // the core the Arduino loop is NOT on: a busy analysis task must not starve loopTask
-              arAnalysisTask, "AudioTask", AR_TASK_STACK_BYTES, NULL, AR_TASK_PRIORITY, &AR_Task, (CONFIG_ARDUINO_RUNNING_CORE == 0) ? 1 : 0
+              // AR_TASK_CORE: troyhacks pins to core 1; th_compat.h lets the build choose
+              arAnalysisTask, "AudioTask", AR_TASK_STACK_BYTES, NULL, AR_TASK_PRIORITY, &AR_Task, AR_TASK_CORE
               #else
               arAnalysisTask, "AudioTask", 8192, NULL, AR_TASK_PRIORITY, & AR_Task, -1
               #endif
@@ -8416,6 +8433,7 @@ class AudioReactive : public Usermod {
         b["ready"]        = rtaTopReady;
         b["healthy"]      = arRtaTopHealthy;
         b["bands"]        = AR_RTA_TOP_BANDS;
+        b["live"]         = rtaTopLive();   // bands below Nyquist, the ones that are run
         b["first_band"]   = AR_RTA_TOP_FIRST;
         b["rate_hz"]      = (double)SAMPLE_RATE;
         b["tau_ms"]       = (double)st.bankTauMs;

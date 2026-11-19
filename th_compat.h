@@ -43,4 +43,19 @@ static constexpr uint32_t prolink_beats_elapsed_public = 0;
 #include <driver/i2c_master.h>
 static inline i2c_master_bus_handle_t globalI2cBusEnsure(int8_t, int8_t) { return nullptr; }
 static inline i2c_port_t globalI2cBusPort(i2c_master_bus_handle_t) { return I2C_NUM_0; }
+
+// Build-time tuning of the analysis. Each can be overridden with -D in the build environment.
+// Classic ESP32 runs at 24 kHz: the filter banks cost per sample, and at 48 kHz they use nearly
+// the whole frame there. Every display band is still below Nyquist (bar 15 tops out at 11.2 kHz).
+#if defined(CONFIG_IDF_TARGET_ESP32) && !defined(AR_SAMPLE_RATE)
+  #define AR_SAMPLE_RATE 24000
+#endif
+// The tempo tracker publishes nothing a stock WLED receiver reads, so it starts disabled.
+#ifndef AR_TEMPO_DEFAULT
+  #define AR_TEMPO_DEFAULT false
+#endif
+// The analysis task's core (troyhacks' choice is core 1).
+#ifndef AR_TASK_CORE
+  #define AR_TASK_CORE 1
+#endif
 // AI: end
