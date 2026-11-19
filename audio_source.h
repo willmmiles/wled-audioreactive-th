@@ -723,8 +723,8 @@ class I2SSource : public AudioSource {
       _dinPin = i2ssdPin;
       _bckPin = i2sckPin;
 
-      if (!pinManager.allocatePin(i2swsPin, true, PinOwner::UM_Audioreactive) ||
-        !pinManager.allocatePin(i2ssdPin, false, PinOwner::UM_Audioreactive)) {
+      if (!PinManager::allocatePin(i2swsPin, true, PinOwner::UM_Audioreactive) ||
+        !PinManager::allocatePin(i2ssdPin, false, PinOwner::UM_Audioreactive)) {
         ERRORSR_PRINTF("\nAR: Failed to allocate I2S pins: ws=%d, sd=%d\n", i2swsPin, i2ssdPin);
         return;
       }
@@ -732,7 +732,7 @@ class I2SSource : public AudioSource {
       // i2ssckPin needs special treatment, since it might be unused on PDM mics
       bool usePDM = false;
       if (i2sckPin != I2S_GPIO_UNUSED) {
-        if (!pinManager.allocatePin(i2sckPin, true, PinOwner::UM_Audioreactive)) {
+        if (!PinManager::allocatePin(i2sckPin, true, PinOwner::UM_Audioreactive)) {
           ERRORSR_PRINTF("\nAR: Failed to allocate I2S pins: sck=%d\n", i2sckPin);
           return;
         }
@@ -753,7 +753,7 @@ class I2SSource : public AudioSource {
 
       _mclkPin = mclkPin;
       if (mclkPin != I2S_GPIO_UNUSED) {
-        if (!pinManager.allocatePin(mclkPin, true, PinOwner::UM_Audioreactive)) {
+        if (!PinManager::allocatePin(mclkPin, true, PinOwner::UM_Audioreactive)) {
           ERRORSR_PRINTF("\nAR: Failed to allocate I2S pin: MCLK=%d\n", mclkPin);
           return;
         }
@@ -813,9 +813,11 @@ class I2SSource : public AudioSource {
           .ws_width       = bitsPerSample,
           .ws_pol         = false,
           .bit_shift      = true,
+          #if SOC_I2S_HW_VERSION_2   // ESP32 and -S2 slots have no alignment option
           .left_align     = true,
           .big_endian     = false,
           .bit_order_lsb  = false,
+          #endif
         };
 
         i2s_std_clk_config_t std_clk_cfg = {
@@ -875,11 +877,11 @@ class I2SSource : public AudioSource {
         i2s_del_channel(_rx_handle);
         _rx_handle = nullptr;
       }
-      if (_wsPin   != I2S_GPIO_UNUSED) pinManager.deallocatePin(_wsPin,   PinOwner::UM_Audioreactive);
-      if (_dinPin  != I2S_GPIO_UNUSED) pinManager.deallocatePin(_dinPin,  PinOwner::UM_Audioreactive);
-      if (_bckPin  != I2S_GPIO_UNUSED) pinManager.deallocatePin(_bckPin,  PinOwner::UM_Audioreactive);
+      if (_wsPin   != I2S_GPIO_UNUSED) PinManager::deallocatePin(_wsPin,   PinOwner::UM_Audioreactive);
+      if (_dinPin  != I2S_GPIO_UNUSED) PinManager::deallocatePin(_dinPin,  PinOwner::UM_Audioreactive);
+      if (_bckPin  != I2S_GPIO_UNUSED) PinManager::deallocatePin(_bckPin,  PinOwner::UM_Audioreactive);
       // Release the master clock pin
-      if (_mclkPin != I2S_GPIO_UNUSED) pinManager.deallocatePin(_mclkPin, PinOwner::UM_Audioreactive);
+      if (_mclkPin != I2S_GPIO_UNUSED) PinManager::deallocatePin(_mclkPin, PinOwner::UM_Audioreactive);
     }
 
     virtual void getSamples(float *buffer, uint16_t num_samples) {
@@ -2157,15 +2159,15 @@ class CodecDevSource : public AudioSource {
       // Claim the I²S pins through pinManager so they show up in the
       // GPIO info table and are protected from other usermods claiming
       // the same pins. Mirror I2SSource::initialize()'s allocation pattern.
-      if (!pinManager.allocatePin(i2swsPin, true,  PinOwner::UM_Audioreactive) ||
-          !pinManager.allocatePin(i2ssdPin, false, PinOwner::UM_Audioreactive)) {
+      if (!PinManager::allocatePin(i2swsPin, true,  PinOwner::UM_Audioreactive) ||
+          !PinManager::allocatePin(i2ssdPin, false, PinOwner::UM_Audioreactive)) {
         ERRORSR_PRINTF("\nAR: failed to allocate I2S pins: ws=%d, sd=%d\n", i2swsPin, i2ssdPin);
         return false;
       }
       _wsPin  = i2swsPin;
       _dinPin = i2ssdPin;
       if (i2sckPin != I2S_GPIO_UNUSED) {
-        if (!pinManager.allocatePin(i2sckPin, true, PinOwner::UM_Audioreactive)) {
+        if (!PinManager::allocatePin(i2sckPin, true, PinOwner::UM_Audioreactive)) {
           ERRORSR_PRINTF("\nAR: failed to allocate I2S pins: sck=%d\n", i2sckPin);
           _deallocateI2sPins();
           return false;
@@ -2173,7 +2175,7 @@ class CodecDevSource : public AudioSource {
         _bckPin = i2sckPin;
       }
       if (mclkPin != I2S_GPIO_UNUSED) {
-        if (!pinManager.allocatePin(mclkPin, true, PinOwner::UM_Audioreactive)) {
+        if (!PinManager::allocatePin(mclkPin, true, PinOwner::UM_Audioreactive)) {
           ERRORSR_PRINTF("\nAR: failed to allocate I2S pin: MCLK=%d\n", mclkPin);
           _deallocateI2sPins();
           return false;
@@ -2257,12 +2259,12 @@ class CodecDevSource : public AudioSource {
       return true;
     }
 
-    /* Release the I2S pins we claimed via pinManager. */
+    /* Release the I2S pins we claimed via PinManager:: */
     void _deallocateI2sPins() {
-      if (_mclkPin != I2S_GPIO_UNUSED) { pinManager.deallocatePin(_mclkPin, PinOwner::UM_Audioreactive); _mclkPin = I2S_GPIO_UNUSED; }
-      if (_bckPin  != I2S_GPIO_UNUSED) { pinManager.deallocatePin(_bckPin,  PinOwner::UM_Audioreactive); _bckPin  = I2S_GPIO_UNUSED; }
-      if (_dinPin  != I2S_GPIO_UNUSED) { pinManager.deallocatePin(_dinPin,  PinOwner::UM_Audioreactive); _dinPin  = I2S_GPIO_UNUSED; }
-      if (_wsPin   != I2S_GPIO_UNUSED) { pinManager.deallocatePin(_wsPin,   PinOwner::UM_Audioreactive); _wsPin   = I2S_GPIO_UNUSED; }
+      if (_mclkPin != I2S_GPIO_UNUSED) { PinManager::deallocatePin(_mclkPin, PinOwner::UM_Audioreactive); _mclkPin = I2S_GPIO_UNUSED; }
+      if (_bckPin  != I2S_GPIO_UNUSED) { PinManager::deallocatePin(_bckPin,  PinOwner::UM_Audioreactive); _bckPin  = I2S_GPIO_UNUSED; }
+      if (_dinPin  != I2S_GPIO_UNUSED) { PinManager::deallocatePin(_dinPin,  PinOwner::UM_Audioreactive); _dinPin  = I2S_GPIO_UNUSED; }
+      if (_wsPin   != I2S_GPIO_UNUSED) { PinManager::deallocatePin(_wsPin,   PinOwner::UM_Audioreactive); _wsPin   = I2S_GPIO_UNUSED; }
     }
 
   private:
@@ -2277,7 +2279,7 @@ class CodecDevSource : public AudioSource {
       _dataIf = nullptr;
 
       // Tear down the I²S RX channel we pre-allocated, and release the
-      // pins back to pinManager.
+      // pins back to PinManager::
       if (_rx_handle) {
         i2s_channel_disable(_rx_handle);
         i2s_del_channel(_rx_handle);
