@@ -1,0 +1,7 @@
+{
+  "name": "wled-audioreactive-th",
+  "build": {
+    "libArchive": false
+  },
+  "dependencies": {}
+}
