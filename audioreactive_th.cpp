@@ -2194,7 +2194,7 @@ class PSRAMScratch {
 public:
   explicit PSRAMScratch(size_t count) {
     _p = (float *)heap_caps_calloc_prefer(count, sizeof(float), 1,
-                                          MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+                                          MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!_p) {
       // No PSRAM and no room in the internal heap either.  The self-test
       // will fault on the first write; say so rather than faulting quietly.
@@ -4388,8 +4388,8 @@ static void measureChainDb(float *outDb, const float *freqs, int nf, int irLen, 
     accRe[p] = 0.0f; accIm[p] = 0.0f;
   }
 
-  float *buf     = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
-  float *scratch = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+  float *buf     = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  float *scratch = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if ((buf == nullptr) || (scratch == nullptr)) {
     if (buf)     free(buf);
     if (scratch) free(scratch);
@@ -4507,8 +4507,8 @@ static void selfTestSine(float *outDb) {
   const float TWO_PI_F = (float)(2.0 * M_PI);
   const int primeLen = selfTestPrimeLength();
 
-  float *buf     = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
-  float *scratch = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+  float *buf     = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  float *scratch = (float*)heap_caps_calloc_prefer(sizeof(float), CHUNK, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if ((buf == nullptr) || (scratch == nullptr)) {
     if (buf)     free(buf);
     if (scratch) free(scratch);
@@ -4828,8 +4828,8 @@ static bool alocateFrameBuffers(void) {
   // heap_caps_calloc_prefer(n, size, num, caps...) is n CHUNKS of size BYTES,
   // with num = the number of capability arguments that follow - not an
   // alignment.
-  if ((vReal = (float*)heap_caps_calloc_prefer(sizeof(float), hopSamples, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL)) == nullptr) return false; // calloc or die
-  if ((vImag = (float*)heap_caps_calloc_prefer(sizeof(float), hopSamples, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL)) == nullptr) return false;
+  if ((vReal = (float*)heap_caps_calloc_prefer(sizeof(float), hopSamples, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) == nullptr) return false; // calloc or die
+  if ((vImag = (float*)heap_caps_calloc_prefer(sizeof(float), hopSamples, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) == nullptr) return false;
   #else
   if ((vReal = (float*) calloc(sizeof(float), hopSamples)) == nullptr) return false; // calloc or die
   if ((vImag = (float*) calloc(sizeof(float), hopSamples)) == nullptr) return false;
@@ -4892,7 +4892,7 @@ void arAnalysisTask(void * parameter)
     float *w = nullptr;
     #ifdef ESP32
       w = (float*)heap_caps_aligned_alloc(16, sizeof(float) * scaleWindowSamples, MALLOC_CAP_SPIRAM);
-      if (!w) w = (float*)heap_caps_aligned_alloc(16, sizeof(float) * scaleWindowSamples, MALLOC_CAP_INTERNAL);
+      if (!w) w = (float*)heap_caps_aligned_alloc(16, sizeof(float) * scaleWindowSamples, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     #else
       w = (float*)calloc(sizeof(float), scaleWindowSamples);
     #endif
@@ -5715,7 +5715,10 @@ void arAnalysisTask(void * parameter)
     const uint64_t tFloorStartUs = esp_timer_get_time();
     if (audioSource != nullptr)  // yield to the DMA ring so it can fill
     {
-      vTaskDelayUntil( &xLastWakeTime, 1);                 // the blocking read is the pacer
+      // The blocking read is the pacer. xLastWakeTime is taken after the read, so a
+      // vTaskDelayUntil() floor expires during the frame's work and never yields; when the work
+      // fills the frame the DMA always has data and lower-priority tasks on this core starve.
+      vTaskDelay(1);
     }
     {
       const uint64_t tFloorUs = esp_timer_get_time() - tFloorStartUs;
@@ -7865,7 +7868,8 @@ class AudioReactive : public Usermod {
           if (audioSource)
             xTaskCreateUniversal(
               #if defined(CONFIG_SOC_CPU_CORES_NUM) && CONFIG_SOC_CPU_CORES_NUM > 1
-              arAnalysisTask, "AudioTask", AR_TASK_STACK_BYTES, NULL, AR_TASK_PRIORITY, &AR_Task, 1
+              // the core the Arduino loop is NOT on: a busy analysis task must not starve loopTask
+              arAnalysisTask, "AudioTask", AR_TASK_STACK_BYTES, NULL, AR_TASK_PRIORITY, &AR_Task, (CONFIG_ARDUINO_RUNNING_CORE == 0) ? 1 : 0
               #else
               arAnalysisTask, "AudioTask", 8192, NULL, AR_TASK_PRIORITY, & AR_Task, -1
               #endif
