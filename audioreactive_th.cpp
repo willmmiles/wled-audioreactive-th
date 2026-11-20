@@ -6415,7 +6415,9 @@ class AudioReactive : public Usermod {
     // by construction.
     void publishLevel() {
       // The input-level slider is the volume's manual gain, the same dB trim the bars get.
-      const float lvl = arGateOpen ? constrain(arMapf(arLevelDb + arInputTrimDb(), AR_LEVEL_DB_LO, AR_LEVEL_DB_HI, 0.0f, 255.0f), 0.0f, 255.0f) : 0.0f;
+      // The volume is linear in amplitude (0 dBFS = 255, -6 dB = half), like v1's: on a dB scale a
+      // beat 6 dB above the music between beats moves the value by only a tenth.
+      const float lvl = arGateOpen ? fminf(255.0f * powf(10.0f, (arLevelDb + arInputTrimDb()) / 20.0f), 255.0f) : 0.0f;
       sampleAvg = lvl;
       volumeSmth = lvl;
       volumeRaw  = (int16_t)lvl;
