@@ -1559,6 +1559,7 @@ static void bankMeasureAaDb() {
 // passed in or is above.
 // ---------------------------------------------------------------------------
 #include "ar_loudness.h"
+void arRegisterBeatEffects();  // AI: ar_beat_fx.cpp
 
 // The bank's calibration: the chain's response and the anti-alias filter's
 // response, both divided out.
@@ -7072,6 +7073,7 @@ class AudioReactive : public Usermod {
     {
       disableSoundProcessing = true; // just to be sure
       if (!initDone) {
+        arRegisterBeatEffects();  // AI: troyhacks' beat effects (ar_beat_fx.cpp), registered once
         // The lock for the sender table. It is made here, once, and it is
         // never given back: the table outlives any one configuration.
         if (arSyncSenderLock == nullptr) {
