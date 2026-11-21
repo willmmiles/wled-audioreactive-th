@@ -60,6 +60,6 @@ static inline i2c_port_t globalI2cBusPort(i2c_master_bus_handle_t) { return I2C_
 #endif
 // The input-level slider's reach either side of 0 dB (troyhacks' curve spanned about -14..+6 dB).
 #ifndef AR_INPUT_TRIM_SPAN_DB
-  #define AR_INPUT_TRIM_SPAN_DB 30.0f
+  #define AR_INPUT_TRIM_SPAN_DB 48.0f
 #endif
 // AI: end
