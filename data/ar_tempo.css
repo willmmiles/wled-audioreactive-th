@@ -1,5 +1,5 @@
 /* troyhacks' tempo panel styles (wled00/data/index.css in his WLED-MM branch) */
-/* WLED 0.17: the panel is in the Colors tab, not floated in the title bar. */
+/* WLED 0.17: the panel is at the top of the Effects tab, not floated in the title bar. */
 #tempowrap {
 	display: inline-block;
 	margin-top: 10px;

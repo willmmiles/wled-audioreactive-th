@@ -224,9 +224,9 @@ window.tempoLock = tempoLock;
 window.tempoDown = tempoDown;
 window.tempoCorrect = tempoCorrect;
 
-// The panel goes in the Colors tab: the core has no slot in the title bar, where troyhacks put it.
+// The panel goes at the top of the Effects tab (troyhacks put it in the title bar, which has no slot).
 // It shows while the board says the tempo tracker runs, and the board's frames feed tempoUpdate().
-var panel = WLED.slot('colors');
+var panel = WLED.slot('effects', {top: true});
 panel.appendChild(WLED.tpl('panel'));
 panel.style.display = "none";
 WLED.onMessage('tempo', function (t) { tempoUpdate(t); });
