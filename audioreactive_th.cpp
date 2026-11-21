@@ -6090,6 +6090,36 @@ static bool arGetBool(const JsonVariant& v, T& dst) {
 }
 
 
+// The TEMPO stream (troyhacks' wsSendTempo(), wled00/ws.cpp in his branch): a compact frame
+// for the main page's tempo panel, at most every WS_TEMPO_INTERVAL_MS. The frame is his; here it
+// goes to every WebSocket client, and only while the tracker runs.
+#ifdef WLED_ENABLE_WEBSOCKETS
+#define WS_TEMPO_INTERVAL_MS 40
+static unsigned long wsLastTempoTime = 0;
+
+static void wsSendTempo(void) {
+  if (millis() - wsLastTempoTime < WS_TEMPO_INTERVAL_MS) return;
+  wsLastTempoTime = millis();
+  if (ws.count() == 0 || !arSettingsSnapshot().tempoEnabled) return;
+
+  // The ONE arbitration: the deck if there is one, the estimator if not.
+  ArBeatSource b = arGetBeatSource(false);
+
+  // The frame is built by hand, not with ArduinoJson: it is a fixed shape
+  // and a fixed size, and the JSON buffer lock is needed elsewhere.
+  char buf[192];
+  int n = snprintf(buf, sizeof(buf),
+    "{\"tempo\":{\"bpm\":%.1f,\"beat\":%u,\"prog\":%.3f,\"live\":%u,\"lock\":%u,"
+    "\"db\":%u,\"dbset\":%u,\"dbo\":%u,\"plink\":%u,\"drift\":%.2f}}",
+    (double)b.bpm, (unsigned)b.beatInBar, (double)b.beatProgress,
+    (unsigned)b.live, (unsigned)b.locked, (unsigned)b.downbeatKnown,
+    (unsigned)b.downbeatSet, (unsigned)b.deckOverride,
+    (unsigned)b.fromProLink, (double)b.driftPct);
+  if (n < 1 || n >= (int)sizeof(buf)) return;
+  ws.textAll(buf, n);
+}
+#endif
+
 class AudioReactive : public Usermod {
 
   private:
@@ -7552,6 +7582,9 @@ class AudioReactive : public Usermod {
       }
       // We cannot wait indefinitely before processing audio data
       if (strip.isServicing() && (millis() - lastUMRun < 2)) return;   // WLEDMM isServicing() is the critical part (be nice, but not too nice)
+#ifdef WLED_ENABLE_WEBSOCKETS
+      wsSendTempo();
+#endif
 
       // sound sync "receive or local"
       bool useNetworkAudio = false;
@@ -9224,6 +9257,7 @@ class AudioReactive : public Usermod {
       // the two objects cannot disagree about what the value is called.
       usermod[F("input_level")] = (int)inputLevel;
       usermod[F("volume_range")] = (int)volumeRangeDb;  // AI: the volume window's depth, dB
+      usermod[F("tempo_on")] = arSettingsSnapshot().tempoEnabled;  // AI: shows the main page's tempo panel
 
       // The codec's MCLK pre-divider.
       //

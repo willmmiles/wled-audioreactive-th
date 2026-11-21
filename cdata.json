@@ -1,0 +1,9 @@
+{
+  "ui": [
+    {
+      "target": "index",
+      "module": "ar-th",
+      "sources": ["ar_tempo.css", "panel.htm", "ar_tempo.js"]
+    }
+  ]
+}

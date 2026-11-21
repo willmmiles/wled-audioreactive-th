@@ -1,0 +1,116 @@
+/* troyhacks' tempo panel styles (wled00/data/index.css in his WLED-MM branch) */
+/* WLED 0.17: the panel is in the Colors tab, not floated in the title bar. */
+#tempowrap {
+	display: inline-block;
+	margin-top: 10px;
+}
+
+#tempowrap .trow {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	padding-bottom: 2px;
+}
+
+#tempowrap .tboxes {
+	display: flex;
+	gap: 3px;
+}
+
+#tempowrap .tbox {
+	position: relative;
+	overflow: hidden;
+	width: 10px;
+	height: 26px;
+	border-radius: 2px;
+	background: var(--c-4);
+}
+
+#tempowrap .tbox::before {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: calc(var(--f, 0) * 100%);
+	background: var(--c-f);
+}
+
+/* The downbeat - beat one - when it is KNOWN: the deck's, or the one the
+   user marked by hand. It is an outline, so the box does not change size
+   when the mark appears. */
+#tempowrap .tbox.db {
+	outline: 1px solid var(--c-l);
+	outline-offset: 0;
+}
+
+#tempoBpm {
+	font-family: monospace;
+	font-size: 16px;
+	font-weight: bold;
+	color: var(--c-f);
+	min-width: 46px;
+	text-align: right;
+}
+
+#tempoDrift {
+	font-family: monospace;
+	font-size: 12px;
+	color: var(--c-c);
+	min-width: 36px;
+	text-align: left;
+}
+
+/* The drift is only interesting while the grid is LOCKED, so the readout
+   is empty the rest of the time - and an empty readout takes no space at
+   all, rather than leaving a gap in the row. */
+#tempoDrift:empty {
+	display: none;
+}
+
+#tempoMode {
+	font-size: 10px;
+	letter-spacing: 0.5px;
+	color: var(--c-c);
+	border: 1px solid var(--c-4);
+	border-radius: 3px;
+	padding: 2px 5px;
+	white-space: nowrap;
+}
+
+/* The three controls, in the style of the title bar's icons: no chrome
+   of their own, they take the bar's colour, and they light up when they
+   are in effect. */
+#tempowrap .tbtn {
+	width: auto;
+	background-color: transparent;
+	border: none;
+	margin: 0;
+	padding: 4px;
+	min-width: 0;
+	line-height: 0;
+	color: var(--c-c);
+	cursor: pointer;
+	border-radius: 4px;
+	transition: color 0.3s, background-color 0.3s;
+}
+
+#tempowrap .tbtn svg {
+	width: 18px;
+	height: 18px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+#tempowrap .tbtn:hover {
+	background-color: var(--c-tbh);
+	color: var(--c-e);
+}
+
+#tempowrap .tbtn.on {
+	color: var(--c-f);
+	background-color: var(--c-tbh);
+}
