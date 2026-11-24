@@ -114,3 +114,36 @@
 	color: var(--c-f);
 	background-color: var(--c-tbh);
 }
+
+/* The song's phrase: a checkbox, because it is a choice and not an
+   action.  It only appears when the beat comes from a deck, because only a
+   deck knows the song's structure. */
+#tempowrap .tchk {
+	display: flex;
+	align-items: center;
+	gap: 3px;
+	font-size: 10px;
+	letter-spacing: 0.5px;
+	color: var(--c-c);
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+#tempowrap .tchk input {
+	margin: 0;
+	width: 12px;
+	height: 12px;
+	cursor: pointer;
+	accent-color: var(--c-f);
+}
+
+#tempowrap .tchk.on {
+	color: var(--c-f);
+}
+
+/* The FILL: the music is in a fill - the song's own, or one the board
+ * invented for a source that has no idea where the song's fills are.  The
+ * effects change their behaviour in a fill, so the panel says so too. */
+#tempowrap .tchk.fill {
+	color: var(--c-y);
+}

@@ -1,5 +1,5 @@
 // The main page's tempo panel and the AudioReactive pane's toggles, from troyhacks' WLED-MM
-// branch (wled00/data/index.js, HEAD 2c9d4c9c). The functions are his.
+// branch (wled00/data/index.js, HEAD e6c20ca2). The functions are his.
 // tempoCmd() is changed to use HTTP only; the exports and the mounting at the end are new.
 
 // The AudioReactive pane's TOGGLES.
@@ -31,7 +31,7 @@ function arToggle(btn, txtOn, txtOff, isOn, cmdOn, cmdOff)
 // fast it is (the BPM), and where the beat comes from (the badge). The
 // three buttons are the controls: lock the grid, mark the downbeat, and
 // move the grid back onto the music.
-var tempo = {bpm:0, beat:0, prog:0, live:0, lock:0, db:0, dbset:0, dbo:0, plink:0, drift:0};
+var tempo = {bpm:0, beat:0, prog:0, live:0, lock:0, db:0, dbset:0, dbo:0, plink:0, drift:0, sid:0};
 var tempoAt = 0;      // when the last frame arrived, on the page's clock
 var tempoBox = -1;    // the box that is filling right now
 
@@ -57,6 +57,16 @@ function tempoUpdate(t)
 	tempoAt = performance.now();
 	var live = !!t.live;
 	var proLink = !!t.plink;
+	// WHICH source: a Pioneer over Pro DJ Link, a Denon over StageLinq, or
+	// Ableton Live over Link.  They are told apart because only one of them
+	// knows the song's phrase - StageLinq and Link have no phrase
+	// structure at all.
+	var sid = t.sid | 0;
+	var srcName = "INTERNAL";
+	if (sid === 1) srcName = "PRO LINK";
+	else if (sid === 2) srcName = "STAGE LINQ";
+	else if (sid === 3) srcName = "ABLETON LINK";
+	else if (sid === 4) srcName = "NETWORK";   // another board's beat, over MoonModules sync
 	var boxes = document.getElementsByClassName('tbox');
 	var cur = live ? Math.min(3, Math.max(0, (t.beat|0) - 1)) : -1;
 	tempoBox = cur;
@@ -100,7 +110,7 @@ function tempoUpdate(t)
 	}
 
 	// Where the beat comes from.
-	gId('tempoMode').textContent = proLink ? "PRO LINK" : "INTERNAL";
+	gId('tempoMode').textContent = srcName;
 
 	// The CONTROLS. In ProLink the deck IS the clock: there is nothing to
 	// lock, nothing to mark and nothing to correct, so the buttons go.
@@ -113,12 +123,47 @@ function tempoUpdate(t)
 	tempoShow('tempoLock', !proLink);
 	// The downbeat's MARK is there even with a deck connected: the deck
 	// numbers the beats, and the user can override it by ear.
-	tempoShow('tempoDown', true);
+	// AI: not with another board's beat: its sender places the downbeat.
+	tempoShow('tempoDown', sid !== 4);
+	// The SONG'S PHRASE is only there with a PIONEER deck: only that deck
+	// knows the song's structure - it reads the phrase table off the CDJ's
+	// USB.  A Denon over StageLinq has no phrase at all - there is no
+	// Phrase state path and the Engine beatgrid holds only beat markers -
+	// and Ableton's Link carries a tempo and a phase, never a structure.
+	// So for those two the checkbox is hidden rather than offered and
+	// ignored.
+	tempoShow('tempoPhrase', proLink && sid === 1);
 	// The CORRECT button is the exception: there is nothing to correct
 	// until the grid has been LOCKED to the music, so it appears with the
 	// lock and disappears with it.
 	tempoShow('tempoCorr', !proLink && locked);
+	// AI: the fills of a received beat are its sender's, so there is nothing to fake here.
+	tempoShow('tempoFills', sid !== 4);
 	gId('tempoLock').classList.toggle('on', locked);
+	// The phrase's checkbox: the board's own state, and the FILL lights up
+	// while the music is in one.
+	var sp = gId('tempoPhrase');
+	if (sp) {
+		var box = sp.querySelector('input');
+		if (box && box.checked !== !!t.sp) box.checked = !!t.sp;
+		sp.classList.toggle('on', !!t.sp);
+		sp.classList.toggle('fill', !!t.fill);
+		sp.title = t.fill ? "The song's phrase - in a FILL" : "Take the downbeat from the song's phrase";
+	}
+	// The FAKE FILLS: the board's own state, and the FILL lights up while
+	// the music is in one the board invented.
+	//
+	// A deck that knows the song says where its fills are.  The other
+	// sources know nothing at all, so this is the board making one up: the
+	// last bar of a four-bar measure, a quarter of the time.
+	var sf = gId('tempoFills');
+	if (sf) {
+		var fbox = sf.querySelector('input');
+		if (fbox && fbox.checked !== !!t.ff) fbox.checked = !!t.ff;
+		sf.classList.toggle('on', !!t.ff);
+		sf.classList.toggle('fill', !!t.ffon);
+		sf.title = t.ffon ? "A FAKE fill - the board invented it" : "Fake a fill on the last bar of a four-bar measure";
+	}
 	// The downbeat's MARK is a state only with a deck.  With the
 	// estimator the button is one-shot: it always marks the beat that is
 	// sounding, and it never lights up, because there is nothing to turn
@@ -203,10 +248,45 @@ function tempoLock()
 function tempoDown()
 {
 	if (tempo.plink && tempo.dbo) {
-		tempoCmd({AudioReactive: {clearDownbeat:true}});
+		// The downbeat is overridden.  If it is the SONG's PHRASE that is
+		// overriding it, then that is what the button turns off - the
+		// phrase is the source's own, so the user cannot mark over it.
+		if (tempo.sp) {
+			tempoCmd({AudioReactive: {songPhrase: false}});
+		} else {
+			tempoCmd({AudioReactive: {clearDownbeat:true}});
+		}
 	} else {
 		tempoCmd({AudioReactive: {setDownbeat:true}});
 	}
+}
+
+// The SONG'S PHRASE.
+//
+// With a deck connected, the deck knows the song's structure - the
+// chorus, the fill - and the board does not.  With this on, the phrase's
+// START is the downbeat: the bar the music is in starts there, and the
+// counters run from it.
+//
+// It is a SETTING and not an action, so it is posted like one and the
+// board's answer comes back in the tempo frame.
+function tempoSongPhrase(on)
+{
+	tempoCmd({AudioReactive: {songPhrase: on}});
+}
+
+// The FAKE FILLS.
+//
+// A deck that knows the song says where its fills are - the phrase packet
+// carries a fill flag and the beat the fill starts on.  StageLinq, Ableton
+// Link and the sound itself know nothing, so the board can invent one: the
+// last bar of a four-bar measure, a quarter of the time.
+//
+// It is a SETTING, posted like one, and the board's answer comes back in
+// the tempo frame.
+function tempoFakeFill(on)
+{
+	tempoCmd({AudioReactive: {fakeFill: on}});
 }
 
 // Move the grid onto the music. The RATE is not touched, so a locked
@@ -223,15 +303,27 @@ window.arToggle = arToggle;
 window.tempoLock = tempoLock;
 window.tempoDown = tempoDown;
 window.tempoCorrect = tempoCorrect;
+window.tempoSongPhrase = tempoSongPhrase;
+window.tempoFakeFill = tempoFakeFill;
 
 // The panel goes at the top of the Effects tab (troyhacks put it in the title bar, which has no slot).
-// It shows while the board says the tempo tracker runs, and the board's frames feed tempoUpdate().
+// It shows while the board says the tempo tracker runs, or while tempo frames arrive: a board that
+// follows another board's beat sends them without running a tracker.
+var PANEL_HOLD_MS = 3000;
+var tempoOn = false;
 var panel = WLED.slot('effects', {top: true});
 panel.appendChild(WLED.tpl('panel'));
-panel.style.display = "none";
-WLED.onMessage('tempo', function (t) { tempoUpdate(t); });
+function panelShow()
+{
+	var fed = tempoAt > 0 && performance.now() - tempoAt < PANEL_HOLD_MS;
+	panel.style.display = (tempoOn || fed) ? "" : "none";
+}
+panelShow();
+setInterval(panelShow, 1000);
+WLED.onMessage('tempo', function (t) { tempoUpdate(t); panelShow(); });
 WLED.on('state', function (s) {
 	var ar = s && s.AudioReactive;
-	panel.style.display = (ar && ar.tempo_on) ? "" : "none";
+	tempoOn = !!(ar && ar.tempo_on);
+	panelShow();
 });
 // AI: end
