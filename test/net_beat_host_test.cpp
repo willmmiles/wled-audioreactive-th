@@ -25,7 +25,8 @@ static ArNetBeatPacket sent(double beats, float bpm, bool bar = true, bool phras
 struct Result { double worst, lag, wobble; int doubled, wrongBar, wrongPhrase; };
 
 // 60 s of packets every 25 ms, delayed 2 ms plus up to jitterMs, a share of them lost; read every 5 ms.
-static Result run(float bpm, double jitterMs, double loss, uint32_t t0, bool pll) {
+// With bunchMs the packets are held, as an access point holds multicast, and released together.
+static Result run(float bpm, double jitterMs, double loss, uint32_t t0, bool pll, double bunchMs = 0) {
   std::mt19937 rng(7);
   std::uniform_real_distribution<double> u(0, 1);
   ArNetBeatClock c;
@@ -37,6 +38,7 @@ static Result run(float bpm, double jitterMs, double loss, uint32_t t0, bool pll
   for (uint32_t t = 0; t < 60000; t += 25) {
     if (u(rng) < loss) continue;
     uint32_t at = t + 2 + (uint32_t)(u(rng) * jitterMs);
+    if (bunchMs > 0) at = (uint32_t)((floor(t / bunchMs) + 1) * bunchMs) + 1 + (uint32_t)(u(rng) * 3);
     if (at < prev) at = prev;             // one stream stays in order
     prev = at;
     pend[np++] = {at, sent(t * (double)bpm / 60000.0, bpm)};
@@ -85,6 +87,20 @@ int main() {
     }
   }
 
+  for (float bpm : {90.0f, 128.0f, 174.0f}) {
+    const Result a = run(bpm, 0, 0.05, 1000, true, 102.4), b = run(bpm, 0, 0.05, 1000, false, 102.4);
+    printf("bunches 102 ms   %5.0f BPM  PLL lag %6.1f wobble %5.1f worst %5.1f ms | unsmoothed lag %6.1f wobble %5.1f worst %5.1f ms | doubled %d bar %d phrase %d\n",
+           bpm, a.lag, a.wobble, a.worst, b.lag, b.wobble, b.worst, a.doubled, a.wrongBar, a.wrongPhrase);
+    CHECK(fabs(a.lag) < 15 && a.wobble < b.wobble, "bunched delivery");
+    CHECK(a.doubled == 0 && a.wrongBar == 0 && a.wrongPhrase == 0, "bunched labels");
+  }
+  { // the sender's phase moves back 0.3 of a beat: followed within a second
+    ArNetBeatClock c; ArNetBeatNow o; uint32_t t = 0;
+    for (; t < 5000; t += 25) c.packet(sent(t * 120.0 / 60000.0, 120.0f), t);
+    for (const uint32_t end = t + 1000; t < end; t += 25) c.packet(sent(t * 120.0 / 60000.0 - 0.3, 120.0f), t);
+    c.now(t, o); double e = o.progress - (t * 120.0 / 60000.0 - 0.3); e -= floor(e + 0.5);
+    CHECK(fabs(e) < 0.12, "back step: %.3f beats off", e);
+  }
   { // two receivers that join at different times agree on bar and phrase
     ArNetBeatClock a, b; ArNetBeatNow x, y;
     for (uint32_t t = 0; t < 20000; t += 25) {

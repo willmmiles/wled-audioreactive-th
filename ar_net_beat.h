@@ -5,8 +5,17 @@
 // https://moonmodules.org/MoonLight/reference/audio-sync.html
 //
 // Packets arrive with the network's jitter, so a packet does not set the clock: the clock runs on
-// at the received tempo, and each packet pulls it a quarter of the way to the packet's phase (the
-// specification's phase-locked loop). A packet at a tempo more than 4% away sets it outright.
+// at the received tempo and packets pull it. A packet at a tempo more than 4% away sets it outright.
+//
+// A packet can be late but never early, so the least late ones say where the beat is. An access
+// point holds multicast for its sleeping stations and releases it in bunches (every 100 ms is
+// usual), so most packets are stale; pulling a quarter of the way to each one, as the
+// specification says, settles at their average age. Instead a packet ahead of the clock pulls it
+// at once, and one behind pulls it only if it is the least late of a window of WINDOW_MS. The
+// window is longer than a bunch is apart, so it holds a fresh packet.
+//
+// Packets more than half a beat old cannot be told from early ones: a bunch interval over that
+// (300 ms at 120 BPM) is not handled.
 //
 // The beat's place in the bar and in the phrase are labels on the clock's whole beats. A label
 // that disagrees with the running count must be repeated before it is believed, because a sender
@@ -42,7 +51,8 @@ struct ArNetBeatNow {
 
 class ArNetBeatClock {
   public:
-    static constexpr float    PULL          = 0.25f;  // how far a packet pulls the clock to its phase
+    static constexpr float    PULL          = 0.5f;   // how far a packet that counts pulls the clock to its phase
+    static constexpr uint32_t WINDOW_MS     = 350;    // the window the least late packet is taken from
     static constexpr float    TEMPO_RESET   = 0.04f;  // a tempo this far away sets the clock outright
     static constexpr uint8_t  LABEL_CONFIRM = 3;      // packets in a row that must agree on new labels
     static constexpr float    BPM_MIN       = 20.0f;  // slower than this is not a beat to follow
@@ -63,8 +73,20 @@ class ArNetBeatClock {
       double pos;
       if (fabsf(p.bpm - _bpm) > _bpm * TEMPO_RESET) {
         pos = predicted + err;
+        restartWindow(nowMs);
       } else {
-        pos = predicted + PULL * err;
+        double pull = 0.0;
+        if (err > 0.0) {
+          pull = PULL * err;
+          restartWindow(nowMs);
+        } else {
+          if (err > _leastLate) _leastLate = err;
+          if (nowMs - _windowMs >= WINDOW_MS) {
+            pull = PULL * _leastLate;
+            restartWindow(nowMs);
+          }
+        }
+        pos = predicted + pull;
         // Never back over a beat that has been shown: it would be a beat twice.
         if (floor(pos) < floor(predicted)) pos = floor(predicted);
       }
@@ -99,6 +121,8 @@ class ArNetBeatClock {
     double   _pos = 0.0;          // the position in beats at _atMs
     uint32_t _atMs = 0;
     float    _bpm = 0.0f;
+    double   _leastLate = -1.0;   // the least late packet of the window, in beats (0 = on time)
+    uint32_t _windowMs = 0;       // when the window began
     bool     _downbeatKnown = false;
     bool     _fill = false;
     // The labels: beat _labelBeat of this clock is place _bar of its bar and _phrase of its phrase.
@@ -116,6 +140,8 @@ class ArNetBeatClock {
 
     bool stale(uint32_t nowMs) const { return (float)(uint32_t)(nowMs - _atMs) * _bpm > STALE_BEATS * 60000.0f; }
 
+    void restartWindow(uint32_t nowMs) { _leastLate = -1.0; _windowMs = nowMs; }
+
     static uint8_t phraseLen(const ArNetBeatPacket& p) {
       return (p.beatInPhrase >= 1 && p.beatInPhrase <= p.phraseBeats) ? p.phraseBeats : 0;
     }
@@ -125,6 +151,7 @@ class ArNetBeatClock {
       _pos  = p.phase;
       _atMs = nowMs;
       _bpm  = p.bpm;
+      restartWindow(nowMs);
       _fill = p.fill;
       _downbeatKnown = p.downbeatKnown;
       _labelBeat = 0;
