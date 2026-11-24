@@ -9,17 +9,17 @@
 //
 // A packet can be late but never early, so the least late ones say where the beat is. An access
 // point holds multicast for its sleeping stations and releases it in bunches (every 100 ms is
-// usual), so most packets are stale; pulling a quarter of the way to each one, as the
-// specification says, settles at their average age. Instead a packet ahead of the clock pulls it
-// at once, and one behind pulls it only if it is the least late of a window of WINDOW_MS. The
-// window is longer than a bunch is apart, so it holds a fresh packet.
+// usual, with stalls of several hundred), so most packets are stale; pulling a quarter of the way
+// to each one, as the specification says, settles at their average age. Instead a packet ahead of
+// the clock pulls it at once, and the others pull it only by the least late of a window of
+// WINDOW_MS, which is longer than the packets are held.
 //
-// Packets more than half a beat old cannot be told from early ones: a bunch interval over that
-// (300 ms at 120 BPM) is not handled.
+// A packet's place in the bar and the phrase say by how many whole beats it is late: at 120 BPM
+// a packet held for 300 ms would otherwise look 200 ms early. Where neither is known, that is
+// the limit.
 //
-// The beat's place in the bar and in the phrase are labels on the clock's whole beats. A label
-// that disagrees with the running count must be repeated before it is believed, because a sender
-// reads its phase and its numbering at slightly different moments around the beat.
+// A sender whose numbering moved is late or early by whole beats in every packet. So when nothing
+// in a whole window was within half a beat, the clock is set to the sender's numbering.
 //
 // No platform calls and no locking: the caller passes the time and guards the object.
 
@@ -52,50 +52,76 @@ struct ArNetBeatNow {
 class ArNetBeatClock {
   public:
     static constexpr float    PULL          = 0.5f;   // how far a packet that counts pulls the clock to its phase
-    static constexpr uint32_t WINDOW_MS     = 350;    // the window the least late packet is taken from
+    static constexpr uint32_t WINDOW_MS     = 500;    // the window the least late packet is taken from
     static constexpr float    TEMPO_RESET   = 0.04f;  // a tempo this far away sets the clock outright
-    static constexpr uint8_t  LABEL_CONFIRM = 3;      // packets in a row that must agree on new labels
     static constexpr float    BPM_MIN       = 20.0f;  // slower than this is not a beat to follow
     static constexpr uint32_t STALE_BEATS   = 4;      // the beat ends this long after the last packet
 
     // Forget the beat: the next packet starts the clock again.
     void reset() { _live = false; }
 
-    void packet(const ArNetBeatPacket& p, uint32_t nowMs) {
+    // A packet that arrived at atMs and is taken at nowMs: the loop gets to it some time later.
+    void packet(const ArNetBeatPacket& p, uint32_t atMs, uint32_t nowMs) {
       if (!(p.bpm >= BPM_MIN)) return;
-      if (!_live || stale(nowMs)) { start(p, nowMs); return; }
+      if (_live && (int32_t)(atMs - _atMs) < 0) atMs = _atMs;   // never before the last one
+      if (!_live || stale(atMs)) { start(p, atMs); return; }
 
-      const double predicted = positionAt(nowMs);
-      double err = (double)p.phase - (predicted - floor(predicted));   // the short way round the beat
-      if (err > 0.5) err -= 1.0;
-      if (err < -0.5) err += 1.0;
+      const double shown     = positionAt(nowMs);      // where the beat is on show
+      const double predicted = positionAt(atMs);
+      const double err       = errorOf(p, predicted);
+      if (phraseLen(p) == _phraseLen) _lenSame = true;
 
-      double pos;
+      double pos = predicted;
+      bool   agrees = err > -0.5;
       if (fabsf(p.bpm - _bpm) > _bpm * TEMPO_RESET) {
-        pos = predicted + err;
-        restartWindow(nowMs);
-      } else {
-        double pull = 0.0;
-        if (err > 0.0) {
-          pull = PULL * err;
-          restartWindow(nowMs);
+        _owed = 0.0;
+        if (agrees) {
+          pos = predicted + err;
         } else {
-          if (err > _leastLate) _leastLate = err;
-          if (nowMs - _windowMs >= WINDOW_MS) {
-            pull = PULL * _leastLate;
-            restartWindow(nowMs);
-          }
+          pos = setOutright(p, predicted);
         }
-        pos = predicted + pull;
-        // Never back over a beat that has been shown: it would be a beat twice.
-        if (floor(pos) < floor(predicted)) pos = floor(predicted);
+        restartWindow(atMs);
+      } else if (err > 0.0) {
+        _owed = 0.0;
+        pos = predicted + PULL * err;
+        restartWindow(atMs);
+      } else if (_owed < 0.0) {
+        pos = predicted + _owed;      // the rest of a correction that was held at a beat
+        restartWindow(atMs);          // what comes before it is done would be counted twice
+      } else {
+        if (err > _leastLate) _leastLate = err;
+        if (atMs - _windowMs >= WINDOW_MS) {
+          if (_leastLate > -0.5 && _lenSame) {
+            _owed = PULL * _leastLate;
+            pos = predicted + _owed;
+          } else {
+            pos = setOutright(p, predicted);
+            agrees = false;           // the labels are taken already
+          }
+          restartWindow(atMs);
+        }
       }
+      // Never back over a beat that has been shown: it would be a beat twice. The clock waits at
+      // the beat instead, and the rest of the correction is owed.
+      const double wanted = pos;
+      const double next = pos + (double)(uint32_t)(nowMs - atMs) * p.bpm / 60000.0;
+      if (floor(next) < floor(shown)) pos += floor(shown) - next;
+      _owed = wanted - pos;
+      if (_owed > -0.001) _owed = 0.0;
+
       _pos  = pos;
-      _atMs = nowMs;
+      _atMs = atMs;
       _bpm  = p.bpm;
-      _fill = p.fill;
-      _downbeatKnown = p.downbeatKnown;
-      label(p, (int64_t)floor(pos - p.phase + 0.5));   // the clock's beat that the packet names
+      if (agrees && phraseLen(p) == _phraseLen) {
+        const int64_t beat  = (int64_t)floor(predicted + err - p.phase + 0.5);   // the clock's beat that the packet names
+        const int64_t moved = beat - _labelBeat;
+        _bar    = (uint8_t)wrap(_bar + moved, 4);
+        _phrase = _phraseLen ? (uint8_t)wrap(_phrase + moved, _phraseLen) : 0;
+        _count  = p.beatCount;
+        _labelBeat = beat;
+        _fill   = p.fill;
+        _downbeatKnown = p.downbeatKnown;
+      }
     }
 
     // Where the beat is now. False when there is none.
@@ -121,8 +147,9 @@ class ArNetBeatClock {
     double   _pos = 0.0;          // the position in beats at _atMs
     uint32_t _atMs = 0;
     float    _bpm = 0.0f;
-    double   _leastLate = -1.0;   // the least late packet of the window, in beats (0 = on time)
+    double   _leastLate = -1e9;   // the least late packet of the window, in beats (0 = on time)
     uint32_t _windowMs = 0;       // when the window began
+    double   _owed = 0.0;         // a correction held at a beat and still to be made, in beats (0 or below)
     bool     _downbeatKnown = false;
     bool     _fill = false;
     // The labels: beat _labelBeat of this clock is place _bar of its bar and _phrase of its phrase.
@@ -131,7 +158,7 @@ class ArNetBeatClock {
     uint8_t  _phrase = 0;         // 0.._phraseLen-1
     uint8_t  _phraseLen = 0;
     uint32_t _count = 0;          // the sender's count at _labelBeat
-    uint8_t  _disagree = 0;       // packets in a row whose labels disagree
+    bool     _lenSame = false;    // a packet of the window had the phrase length of the labels
     uint32_t _gen = 0;
 
     static int64_t wrap(int64_t v, int64_t n) { const int64_t r = v % n; return r < 0 ? r + n : r; }
@@ -140,22 +167,66 @@ class ArNetBeatClock {
 
     bool stale(uint32_t nowMs) const { return (float)(uint32_t)(nowMs - _atMs) * _bpm > STALE_BEATS * 60000.0f; }
 
-    void restartWindow(uint32_t nowMs) { _leastLate = -1.0; _windowMs = nowMs; }
+    void restartWindow(uint32_t atMs) { _leastLate = -1e9; _windowMs = atMs; _lenSame = false; }
+
+    static bool barOf(const ArNetBeatPacket& p) { return p.beatInBar >= 1 && p.beatInBar <= 4; }
+
+    // The packet's error from the clock within the beat alone, the short way round.
+    static double shortError(const ArNetBeatPacket& p, double predicted) {
+      double e = (double)p.phase - (predicted - floor(predicted));
+      if (e > 0.5) e -= 1.0;
+      if (e < -0.5) e += 1.0;
+      return e;
+    }
+
+    // The packet's error from the clock in beats: above 0 it is early, at most 0.5; below, late.
+    // Labels that contradict each other are as late as can be, so they count for nothing.
+    double errorOf(const ArNetBeatPacket& p, double predicted) const {
+      const int64_t beat  = (int64_t)floor(predicted);
+      const double  frac  = predicted - (double)beat;
+      const int64_t moved = beat - _labelBeat;
+      const uint8_t len   = phraseLen(p);
+      int period = 1;
+      double e = (double)p.phase - frac;
+      double early = 0.25;                       // no labels: lateness of up to 0.75 can be told
+      if (len && len == _phraseLen) {
+        period = len;
+        e += (double)(p.beatInPhrase - 1) - (double)wrap(_phrase + moved, len);
+        early = 0.5;
+      } else if (barOf(p)) {
+        period = 4;
+        e += (double)(p.beatInBar - 1) - (double)wrap(_bar + moved, 4);
+        early = 0.5;
+      }
+      while (e > early) e -= period;
+      while (e <= early - period) e += period;
+      if (period > 4 && barOf(p)) {              // the bar must say the same beat
+        const int64_t named = (int64_t)floor(predicted + e - p.phase + 0.5);
+        if (wrap(_bar + named - _labelBeat, 4) != p.beatInBar - 1) return -1e9;
+      }
+      return e;
+    }
 
     static uint8_t phraseLen(const ArNetBeatPacket& p) {
       return (p.beatInPhrase >= 1 && p.beatInPhrase <= p.phraseBeats) ? p.phraseBeats : 0;
     }
 
-    void start(const ArNetBeatPacket& p, uint32_t nowMs) {
+    void start(const ArNetBeatPacket& p, uint32_t atMs) {
       _live = true;
       _pos  = p.phase;
-      _atMs = nowMs;
+      _atMs = atMs;
       _bpm  = p.bpm;
-      restartWindow(nowMs);
-      _fill = p.fill;
-      _downbeatKnown = p.downbeatKnown;
+      restartWindow(atMs);
       _labelBeat = 0;
+      _owed = 0.0;
       takeLabels(p, 0);
+    }
+
+    // Set the clock to the packet's phase and numbering; returns the position.
+    double setOutright(const ArNetBeatPacket& p, double predicted) {
+      const double pos = predicted + shortError(p, predicted);
+      takeLabels(p, (int64_t)floor(pos - p.phase + 0.5));
+      return pos;
     }
 
     void takeLabels(const ArNetBeatPacket& p, int64_t beat) {
@@ -165,24 +236,9 @@ class ArNetBeatClock {
       _phrase    = _phraseLen ? (uint8_t)(p.beatInPhrase - 1) : 0;
       _count     = p.beatCount;
       _labelBeat = beat;
-      _disagree  = 0;
+      _fill      = p.fill;
+      _downbeatKnown = p.downbeatKnown;
       _gen++;
-    }
-
-    void label(const ArNetBeatPacket& p, int64_t beat) {
-      const int64_t moved = beat - _labelBeat;
-      const uint8_t len   = phraseLen(p);
-      const bool barSame  = p.beatInBar < 1 || p.beatInBar > 4 || wrap(_bar + moved, 4) == p.beatInBar - 1;
-      const bool phrSame  = len == _phraseLen && (len == 0 || wrap(_phrase + moved, len) == p.beatInPhrase - 1);
-      if (barSame && phrSame) {
-        _bar       = (uint8_t)wrap(_bar + moved, 4);
-        _phrase    = len ? (uint8_t)wrap(_phrase + moved, len) : 0;
-        _count     = p.beatCount;
-        _labelBeat = beat;
-        _disagree  = 0;
-      } else if (++_disagree >= LABEL_CONFIRM) {
-        takeLabels(p, beat);
-      }
     }
 };
 // AI: end

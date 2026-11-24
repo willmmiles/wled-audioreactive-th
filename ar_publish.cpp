@@ -501,10 +501,10 @@ static ArNetBeatClock    arNetBeat;
 static std::atomic<bool> arNetBeatSeen{false};   // a board that never received a beat asks nothing else
 static inline uint32_t arNetNowMs() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }   // the native timer, as the handoff uses
 
-void arPublishNetworkBeat(const ArNetBeatPacket& p, bool newSender) {
+void arPublishNetworkBeat(const ArNetBeatPacket& p, bool newSender, uint32_t atMs) {
   ArPublishGuard guard;
   if (newSender) arNetBeat.reset();
-  arNetBeat.packet(p, arNetNowMs());
+  arNetBeat.packet(p, atMs, arNetNowMs());
   arNetBeatSeen.store(true, std::memory_order_relaxed);
 }
 // AI: end

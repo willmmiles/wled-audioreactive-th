@@ -281,7 +281,8 @@ bool arGetSourceBeat(ArSourceBeat* d);
 // wins; it counts while packets keep coming, and its phase runs on at its
 // tempo between them.
 // AI: the packets steer a clock - see ar_net_beat.h. A change of sender starts it again.
-void arPublishNetworkBeat(const ArNetBeatPacket& p, bool newSender);
+// AI: atMs is when the packet arrived, by millis().
+void arPublishNetworkBeat(const ArNetBeatPacket& p, bool newSender, uint32_t atMs);
 
 // The BEAT SOURCE: the board's one answer to "what is the beat?"
 //
