@@ -1558,6 +1558,7 @@ static void bankMeasureAaDb() {
 // ---------------------------------------------------------------------------
 #include "ar_loudness.h"
 void arRegisterBeatEffects();  // AI: ar_beat_fx.cpp
+void arRegisterRtaEffects();   // AI: ar_rta_fx.cpp
 
 // The bank's calibration: the chain's response and the anti-alias filter's
 // response, both divided out.
@@ -7176,6 +7177,7 @@ class AudioReactive : public Usermod {
         uint8_t rta[NUM_RTA_CHANNELS] = {0};
         memcpy(rta, f.thirds, min((int)f.thirdsCount, (int)NUM_RTA_CHANNELS));
         arPublishRtaBands(rta);
+        arResetRtaDb();   // AI: the absolute levels were this board's own, and are now old
         mmRxThirdsMs = millis();
       }
       if (f.hasBeat) {   // another board's beat: a beat source here (AR_SRC_NETWORK), after the decks
@@ -7389,6 +7391,7 @@ class AudioReactive : public Usermod {
       disableSoundProcessing = true; // just to be sure
       if (!initDone) {
         arRegisterBeatEffects();  // AI: troyhacks' beat effects (ar_beat_fx.cpp), registered once
+        arRegisterRtaEffects();   // AI: the 31-band effects (ar_rta_fx.cpp)
         // The lock for the sender table. It is made here, once, and it is
         // never given back: the table outlives any one configuration.
         if (arSyncSenderLock == nullptr) {
