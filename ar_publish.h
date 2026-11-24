@@ -175,13 +175,20 @@ struct ArTempoFrame {
   uint8_t  beatInMeasure32; // 1..32; 1 is the FIRST beat of the thirty-two
   uint8_t  downbeatKnown;   // 1 when the downbeat is a MEASUREMENT, not a convention
   uint8_t  downbeatSet;     // 1 when the USER marked the downbeat by hand
+  uint32_t downbeatGen;     // the identity of the user's mark - bumped on every mark
+  uint8_t  songPhrase;      // 1 when the downbeat comes from the SONG's phrase
+  uint8_t  fakeFill;        // 1 when the user wants FILLS FAKED - for the sources that have none
   // The ProLink OVERRIDE: the user marked a downbeat while the deck was
   // playing, so the deck's numbering is rotated to the beat they marked.
-  // It is an OFFSET from the deck's packets - the deck's tempo, phase and
-  // thirty-two are still the deck's own.
+  // It is an OFFSET from the deck's packets - the deck's tempo and phase
+  // are still the deck's own - and the bar number and the sixteen-beat
+  // phrase are counted FROM THE MARK (see ArBeatSource::barCount).
   uint8_t  deckOverride;    // 1 when the override is on
   uint8_t  deckDownbeat;    // the DECK's beat that was marked, 0..3
   uint32_t deckElapsedAtMark; // the deck's beat count when it was marked
+  uint8_t  deckSourceId;    // WHICH deck the mark was taken against - a mark
+                            // belongs to the deck it was taken on, and must
+                            // not rotate a DIFFERENT deck's numbering
   float    downbeatT;       // the bar profile's t-score: how sure the downbeat is
   uint32_t beatCount;       // beats counted since the lock (the monotonic counter)
   // The ProLink reference: the deck's grid, measured against ours.  All zero
@@ -199,6 +206,72 @@ struct ArTempoFrame {
 
 // Publish one whole tempo frame.
 void arPublishTempo(const ArTempoFrame& t);
+
+// ---------------------------------------------------------------------------
+// THE EXTERNAL SOURCES.
+//
+// Something that speaks for itself: a Pioneer CDJ over Pro DJ Link, a Denon
+// DJ unit over StageLinq, or Ableton Live over Link.  All of them are master
+// clocks - they know their own tempo and their own phase exactly, which is
+// something a measurement of the sound can never be.
+//
+// They are DIFFERENT protocols on different networks, and they can be
+// compiled in together, so the core does not know about any of them
+// directly: each usermod publishes its numbers here, and the arbitration
+// below asks for whichever is talking.
+//
+// The order of preference is the order of authoring: the Pioneer first,
+// then the Denon, then Ableton.  Only one of them drives at a time.
+// ---------------------------------------------------------------------------
+
+// Which source is driving.
+enum ArSourceId : uint8_t {
+  AR_SRC_NONE      = 0,
+  AR_SRC_PROLINK   = 1,   // a Pioneer deck, over Pro DJ Link
+  AR_SRC_STAGELINQ = 2,   // a Denon DJ unit, over StageLinq
+  AR_SRC_ABLETON   = 3,   // Ableton Live, over Link
+  AR_SRC_NETWORK   = 4    // another board's beat, received in the MoonModules sync format
+};
+
+// The MARK's identity - the namespace each kind of mark lives in.
+//
+// The bar number is rebased when the mark's identity CHANGES, so two marks
+// must never share one identity.  There are three kinds: the song's
+// phrase, the user's mark on a deck, and the user's mark on the
+// estimator.  The phrase takes the top bit, the estimator's mark takes the
+// next, and the deck's mark carries the deck's own beat count in the low
+// bits - which is small enough never to reach them.
+#define AR_MARK_GEN_PHRASE   0x80000000u
+#define AR_MARK_GEN_INTERNAL  0x40000000u
+
+// What a source says about where the beat is.
+//
+// The same numbers for every source: the rate, the beat in the bar, the
+// progress through it, the count of beats into the song, and whether the
+// source is there at all.
+struct ArSourceBeat {
+  float    bpm;           // beats per minute (0 = unknown)
+  uint8_t  beatInBar;     // 1..4, in the SOURCE's own grid; 0 = unknown
+  float    beatProgress;  // 0..1 through the current beat
+  uint32_t beatsElapsed;  // the source's beat in the song
+  uint32_t barsElapsed;   // the source's own count of bars into the song
+  uint8_t  connected;     // 1 when the source is there
+  uint8_t  sourceId;      // an ArSourceId
+};
+
+// The deck that is driving, if there is one.
+//
+// The core asks for this, and the usermods that publish it answer.  Only
+// ONE deck drives at a time: the first one that is connected and has a
+// beat wins, and the other is ignored until this one goes away.
+bool arGetSourceBeat(ArSourceBeat* d);
+
+// A beat received over the network, in the MoonModules audio-sync format: the
+// beat another board decided, from its deck, Ableton or its estimator. It is a
+// source after the decks and Ableton, so a deck this board hears itself still
+// wins; it counts while packets keep coming, and its phase runs on at its
+// tempo between them.
+void arPublishNetworkBeat(float bpm, uint8_t beatInBar, float beatProgress, uint32_t beatsElapsed);
 
 // The BEAT SOURCE: the board's one answer to "what is the beat?"
 //
@@ -226,10 +299,42 @@ struct ArBeatSource {
   uint8_t  live;            // 1 when there is a beat to show
   uint8_t  downbeatKnown;   // the downbeat is KNOWN - the deck's, or the user's
   uint8_t  fromProLink;     // 1 when the DECK is the source, 0 for the estimator
+  uint8_t  sourceId;        // WHICH deck - an ArSourceId (0 = the estimator)
   uint8_t  beatInMeasure32; // 1..32; 1 is the FIRST beat of the thirty-two
   uint8_t  locked;          // 1 when the estimator's clock is frozen
   uint8_t  downbeatSet;     // 1 when the USER marked the downbeat by hand
   uint8_t  deckOverride;    // 1 when the user's mark overrides the DECK's numbering
+  // The MARK: the beat that is beat one.
+  //
+  // It is the user's own mark, or the song's phrase - both of them say
+  // where the bar starts, and the phrase wins when the user has asked for
+  // it.  The phrase's start is in the PAST, so the mark carries how far
+  // back it is.
+  uint8_t  markOn;          // 1 when a mark is in force
+  uint8_t  markBeat;        // the deck's beat (0..3) that is beat one
+  uint32_t markBack;        // the whole beats from now back to the marked beat
+  uint32_t markAt;          // the source's count at the marked beat
+  uint32_t markGen;         // bumped when the mark changes
+  // The PHRASE: the song's structure, when there is one.
+  uint8_t  phraseOn;        // 1 when there is a phrase
+  uint8_t  phraseFill;      // 1 when the phrase is a FILL
+  // THE FAKE FILL.
+  //
+  // A Pioneer knows where its fills are - the phrase packet says "this
+  // phrase has a fill, starting at beat N" - so a fill is the TAIL of a
+  // phrase.  The other sources know nothing about the song: StageLinq has
+  // no phrase structure, Ableton Link has a beat and a phase, and the
+  // sound says nothing at all.
+  //
+  // So the board can INVENT one, when the user asks for it: the last bar
+  // of a four-bar measure, some of the time.  It is a fiction and it
+  // is used as one - it never moves the downbeat.
+  uint8_t  fakeFill;        // 1 when the user wants fills faked
+  uint8_t  fakeFillOn;      // 1 when the bar we are in IS a fake fill
+  uint8_t  phraseKind;      // the phrase's TYPE - an ArPhraseKind
+  int32_t  phraseIndex;     // the phrase's number in the track
+  uint32_t phraseIn;        // the beats into the phrase
+  uint8_t  songPhrase;      // 1 when the downbeat comes from the SONG's phrase
   // The BAR NUMBER - on the same grid as the phase below.
   //
   // It is the bar the music is in, counted on the grid the phase runs on.
@@ -238,13 +343,22 @@ struct ArBeatSource {
   // which is not the beat rate - so its bar boundary can be a beat away
   // from the phase's.  A light that turns round when the COUNT says the
   // bar turned round reverses in the middle of the bar.
+  //
+  // WITH THE USER'S PROLINK MARK ON it is counted FROM THE MARK: the bar
+  // the user marked is bar zero, and the count runs from there.  So the
+  // mark restarts the effect's cycle, its sweep direction and its
+  // sixteen-beat phrase, and not only the beat number.
   uint32_t barCount;
   // The beat COUNTER - the master's, for the source that is driving.
   //
-  // It is what the effects count on: the bars are this divided by four,
-  // and the master tempo's counter RESTARTS when the user marks the
-  // downbeat, so an effect that counts on this realigns with the mark
-  // instead of carrying on from wherever it had got to.
+  // It RESTARTS when the user marks the downbeat, so it realigns with the
+  // mark instead of carrying on from wherever it had got to.
+  //
+  // It is NOT what the effects count on.  With a deck driving it is the
+  // deck's own count, and that rides the status stream, which is not the
+  // beat rate - so it jumps two or three beats at a time.  The BAR NUMBER
+  // above is the counter the effects use: it is on the grid's own phase,
+  // so it is exact.
   uint32_t beatCount;
   float    driftMs;         // the grid's phase error against the music, ms
   float    driftPct;        // that error as a percentage of the beat
@@ -295,5 +409,62 @@ void arCopyTempoLocked(ArTempoFrame* dest);
 
 // Forget the published tempo frame.
 void arResetTempo();
+
+// ---------------------------------------------------------------------------
+// The SONG PHRASE.
+//
+// Where the music is, structurally: the intro, the verse, the chorus, the
+// fill.  A source that knows - a DJ deck, a lighting desk - publishes the
+// phrase the music is in, and the board's clock uses it.
+//
+// It is in the CORE on purpose.  The source that provides it may change - a
+// deck today, something else tomorrow - and everything that reads the phrase
+// reads it from here, so nothing downstream has to know where it came from.
+// ---------------------------------------------------------------------------
+
+// The phrase's TYPE.
+//
+// The source maps its own vocabulary onto these: the Pioneer's kinds are
+// relative to the mood, so its "kind 5" is a chorus in a high-mood track and
+// a verse in a low-mood one.
+enum ArPhraseKind : uint8_t {
+  AR_PHRASE_NONE     = 0,
+  AR_PHRASE_UNKNOWN  = 1,
+  AR_PHRASE_INTRO    = 2,
+  AR_PHRASE_VERSE    = 3,
+  AR_PHRASE_CHORUS   = 4,
+  AR_PHRASE_BRIDGE   = 5,
+  AR_PHRASE_UP       = 6,
+  AR_PHRASE_DOWN     = 7,
+  AR_PHRASE_OUTRO    = 8
+};
+
+struct ArSongPhrase {
+  int32_t  index;        // the phrase's number in the track; -1 = there is none
+  uint32_t startBeat;    // the beat it starts on, in the SOURCE's beat numbering (1-based)
+  uint32_t beatCount;    // how many beats it lasts
+  uint32_t currentBeat;  // the source's CURRENT beat - the same numbering
+  uint8_t  kind;         // the phrase's TYPE - an ArPhraseKind
+  uint8_t  fill;         // 1 when it is a FILL - a flag on top of the kind
+  char     name[24];     // the label, for a reader that wants to show it
+  uint32_t generation;   // bumped on every change, so a reader can see it
+};
+
+// Publish the phrase the music is in.
+//
+// The source calls it when the phrase changes.  The board's clock reads it
+// and uses the phrase's START as the downbeat, so the bar the music is in
+// starts there.
+void arPublishSongPhrase(const ArSongPhrase& p);
+
+// Copy the published phrase into dest.  Returns whether there is one.
+bool arCopySongPhrase(ArSongPhrase* dest);
+
+// May the published phrase be used?  The same answer arCopySongPhrase
+// gives, without the copy.
+bool arSongPhraseUsable(void);
+
+// Forget the published phrase.
+void arResetSongPhrase(void);
 
 #endif // WLED_AR_PUBLISH_H

@@ -31,13 +31,6 @@
 static float TROYHACKS_DBREF      = 0.0f;
 static float TROYHACKS_DBREF_BOOT = 0.0f;
 
-// The ProLink usermod's published deck grid. Without that usermod there is never a deck.
-#if !defined(USERMOD_PIONEER_PROLINK) && !defined(USERMOD_PIONEER_PROLINK_V3)
-static constexpr bool     prolink_connected_public     = false;
-static constexpr uint8_t  prolink_beat_public          = 0;
-static constexpr uint32_t prolink_beats_elapsed_public = 0;
-#endif
-
 // MM provides a shared new-driver (i2c_master) bus for codec chips. WLED 0.17 owns I2C through
 // Wire, so codec sources are unavailable here; plain I2S/PDM microphones do not need I2C.
 #include <driver/i2c_master.h>

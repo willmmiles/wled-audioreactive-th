@@ -10,6 +10,7 @@
 #include "ar_publish.h"
 
 #include <atomic>
+#include <esp_random.h>    // the hardware random, for the fake fill's roll
 #include <esp_timer.h>     // the native timer, for the handoff's decay
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -184,6 +185,8 @@ void arCopyTempoLocked(ArTempoFrame* dest) {
     dest->beatInBar = 0; dest->valid = 0;
     dest->beatInMeasure = 0; dest->beatInMeasure32 = 0;
     dest->downbeatKnown = 0; dest->downbeatSet = 0;
+    dest->downbeatGen = 0;
+    dest->fakeFill = 0;
     dest->downbeatT = 0.0f; dest->beatCount = 0;
     dest->refBpm = 0.0f; dest->refErrMs = 0.0f;
     dest->refBeat = 0; dest->refOurBeat = 0;
@@ -251,6 +254,41 @@ static uint8_t  arHandoffSrc    = 0;      // 0 none, 1 the estimator, 2 the deck
 static float    arHandoffAcc    = 0.0f;   // the source's phase, unwrapped, in beats
 static uint32_t arHandoffAccAt  = 0;      // when that was, ms
 static float    arHandoffBpm    = 0.0f;   // the tempo of that source
+
+// The ProLink MARK's REBASE.
+//
+// The bar number is the grid's own count, and it counts from wherever the
+// grid started - which is not where the user says the bar starts.  So the
+// mark REBASES it: the bar the user marked is bar zero, and the count runs
+// from there.
+//
+// The rebase is the grid's position at the START of the beat the user
+// marked.  That beat is beat one of the bar - the rotation in
+// arGetBeatSource() makes it so - so this is the bar's start, and the
+// count is exact on the downbeat.
+//
+// The deck's OWN count cannot be used here.  It is the deck's position in
+// the song, and it rides the status stream, which is not the beat rate:
+// on a real deck it arrives about once a second, so it jumps two or
+// three beats at a time.  The grid's phase runs free between the beat
+// packets and is exact, so the counters are counted on THAT.
+static float    arHandoffDeckAtMark = 0.0f;   // the grid's position at the marked beat
+static uint32_t arHandoffMarkGen    = 0;      // the mark's identity, as it was last time
+static uint8_t  arHandoffMarkOn     = 0;      // 1 when a mark was in force last time
+
+// THE FAKE FILL's roll.
+//
+// Which measure the roll was made for - the measure's number and the mark
+// it was counted from, so a new grid rolls again - and what the roll said.
+static uint64_t arFakeFillMeasure   = 0xFFFFFFFFFFFFFFFFull;
+static bool     arFakeFillOn        = false;
+
+// The chance that a four-bar measure ends in a fill, in PERCENT.
+//
+// 25 for now - one measure in four.  It was picked for the first test: if
+// the fakes read well it becomes a setting the user can turn, and if they
+// do not, it goes back to zero.
+#define AR_FAKE_FILL_PERCENT 25
 
 // How fast the correction is let go, in BEATS.  Four beats is a bar: the
 // light slows for a bar and is back on the grid by the next one.
@@ -372,14 +410,337 @@ static void arApplyHandoff(ArBeatSource* b) {
   //
   // The unwrapped phase is the exact position in beats, and it is what the
   // light follows, so the bar it gives is the bar the light is in.
-  const float accBar = floorf(arHandoffAcc / 4.0f);
-  b->barCount = (accBar > 0.0f) ? (uint32_t)accBar : 0u;
+  //
+  // WITH THE USER'S MARK ON, the number is counted from the mark: the bar
+  // the user marked is bar zero.  That is what makes the mark a real
+  // override and not only a rotation of the beat number - the effect's
+  // cycle, its sweep direction and its sixteen-beat phrase all start again
+  // on the beat the user marked.
+  //
+  // The rebase is the grid's position at the START of the marked beat: the
+  // phase is the position inside the current beat, and the marked beat is
+  // markBack whole beats back.  The user's own mark is the beat sounding
+  // now, so markBack is zero for it - and the song's phrase is a mark in
+  // the PAST, so markBack is how far back it is.
+  if (b->markOn) {
+    // The rebase is taken when the mark CHANGES - the user marks a beat,
+    // or the song moves to another phrase - and held until then.  A mark
+    // that comes back after being off is a new mark too, even if it is
+    // the same beat: the counters have moved on since.
+    if (b->markGen != arHandoffMarkGen || !arHandoffMarkOn) {
+      arHandoffMarkGen = b->markGen;
+      arHandoffDeckAtMark = arHandoffAcc - (float)b->markBack - phase;
+    }
+    arHandoffMarkOn = 1;
+    const float rel = arHandoffAcc - arHandoffDeckAtMark;
+    const float relBar = floorf(rel / 4.0f);
+    b->barCount = (relBar > 0.0f) ? (uint32_t)relBar : 0u;
+  } else {
+    arHandoffMarkOn = 0;
+    const float accBar = floorf(arHandoffAcc / 4.0f);
+    b->barCount = (accBar > 0.0f) ? (uint32_t)accBar : 0u;
+  }
+
+  // THE FAKE FILL.
+  //
+  // A Pioneer knows where its fills are: the phrase packet carries a fill
+  // flag and the beat the fill starts on, so a fill is the TAIL of a
+  // phrase.  The other sources know nothing about the song - StageLinq has
+  // no phrase structure at all, Ableton Link has a beat and a phase, and
+  // the sound says nothing.
+  //
+  // So the board can INVENT one, when the user asks for it: the last bar
+  // of a four-bar measure, some of the time.  A fill is the tail of
+  // something, so the fake one is the tail of the measure - the fourth
+  // bar, and it ends with it.  How often is AR_FAKE_FILL_PERCENT.
+  //
+  // The roll is made ONCE per measure, when the measure changes, so the
+  // whole measure agrees on whether it ends in a fill.  The mark is part
+  // of the roll's identity: a new grid is a new measure, and a new
+  // chance.
+  //
+  // A Pioneer is never given a fake fill: it knows the song, and a fill
+  // it does not have is a fill it does not want.
+  b->fakeFillOn = 0;
+  if (b->fakeFill && b->sourceId != AR_SRC_PROLINK && b->live) {
+    const uint64_t id = ((uint64_t)b->markGen << 32) | (uint64_t)(b->barCount / 4u);
+    if (id != arFakeFillMeasure) {
+      arFakeFillMeasure = id;
+      // The roll: AR_FAKE_FILL_PERCENT of the measures, and no more.
+      arFakeFillOn = (esp_random() % 100u) < (uint32_t)AR_FAKE_FILL_PERCENT;
+    }
+    if (arFakeFillOn && (b->barCount % 4u) == 3u) b->fakeFillOn = 1;
+  } else {
+    arFakeFillMeasure = 0xFFFFFFFFFFFFFFFFull;
+    arFakeFillOn = false;
+  }
 
   arHandoffAccAt = now;
   arHandoffBpm   = b->bpm;
 }
 
-// The beat source: ProLink first, the estimator second.
+// ---------------------------------------------------------------------------
+// The deck that is driving.
+//
+// Each deck usermod publishes its numbers in its own file-scope globals, and
+// this asks them.  Only ONE deck drives at a time: the first one that is
+// really there - connected, with a rate and a beat - wins, and the other is
+// ignored until this one goes away.
+//
+// The three sources are different protocols on different networks: a
+// Pioneer CDJ over Pro DJ Link, a Denon DJ unit over StageLinq, and
+// Ableton Live over Link.  The core does not know about any of them beyond
+// the numbers they publish, and it asks for them in the order they were
+// written: the Pioneer first, then the Denon, then Ableton.
+// ---------------------------------------------------------------------------
+// The beat a MoonModules sender decided, as the AudioReactive usermod received
+// it. The same volatile-globals handover the deck usermods use.
+static volatile float    arNetBeatBpm      = 0.0f;
+static volatile uint8_t  arNetBeatInBar    = 0;
+static volatile float    arNetBeatProgress = 0.0f;
+static volatile uint32_t arNetBeatElapsed  = 0;
+static volatile uint32_t arNetBeatAtMs     = 0;
+static constexpr uint32_t AR_NET_BEAT_STALE_MS = 2000;   // a sender silent this long has stopped
+static inline uint32_t arNetNowMs() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }   // the native timer, as the handoff uses
+
+void arPublishNetworkBeat(float bpm, uint8_t beatInBar, float beatProgress, uint32_t beatsElapsed) {
+  arNetBeatBpm      = bpm;
+  arNetBeatInBar    = beatInBar;
+  arNetBeatProgress = beatProgress;
+  arNetBeatElapsed  = beatsElapsed;
+  arNetBeatAtMs     = arNetNowMs();
+}
+
+bool arGetSourceBeat(ArSourceBeat* d) {
+  if (!d) return false;
+  memset(d, 0, sizeof(*d));
+
+  #if defined(USERMOD_PIONEER_PROLINK) || defined(USERMOD_PIONEER_PROLINK_V3)
+  {
+    // ProLink globals - file-scope volatile in usermods_list.cpp. The
+    // beatInMeasure sentinel 0 ("no packet yet") falls through, so there is
+    // no beat before the first CDJ hello.
+    extern volatile float   prolink_bpm_public;            // beats per minute (0 = unknown)
+    extern volatile uint8_t prolink_beat_public;           // beat-in-measure 1..4, in the SHIFTED grid
+    extern volatile float   prolink_beat_progress_public;  // 0..1 within the current beat
+    extern volatile bool    prolink_connected_public;      // true while following a master CDJ
+    extern volatile uint32_t prolink_beats_elapsed_public;   // the deck's beat in the song
+    extern volatile uint8_t prolink_bars_elapsed_public;    // the deck's own count of bars
+
+    if (prolink_connected_public && prolink_bpm_public > 0.0f && prolink_beat_public != 0u) {
+      d->bpm          = prolink_bpm_public;
+      d->beatInBar    = prolink_beat_public;
+      d->beatProgress = prolink_beat_progress_public;
+      d->beatsElapsed = prolink_beats_elapsed_public;
+      d->barsElapsed  = prolink_bars_elapsed_public;
+      d->connected    = 1;
+      d->sourceId     = AR_SRC_PROLINK;
+      return true;
+    }
+  }
+  #endif
+
+  #if defined(USERMOD_DENON_STAGELINQ)
+  {
+    // The StageLinq globals - the same five numbers, from a Denon DJ unit.
+    extern volatile float    stagelinq_bpm_public;           // beats per minute (0 = unknown)
+    extern volatile uint8_t  stagelinq_beat_public;          // beat-in-bar 1..4, on the deck's own grid
+    extern volatile float    stagelinq_beat_progress_public; // 0..1 within the current beat
+    extern volatile bool     stagelinq_connected_public;     // true while a deck is driving
+    extern volatile uint32_t stagelinq_beats_elapsed_public;  // the deck's beat in the song
+
+    if (stagelinq_connected_public && stagelinq_bpm_public > 0.0f && stagelinq_beat_public != 0u) {
+      d->bpm          = stagelinq_bpm_public;
+      d->beatInBar    = stagelinq_beat_public;
+      d->beatProgress = stagelinq_beat_progress_public;
+      d->beatsElapsed = stagelinq_beats_elapsed_public;
+      // StageLinq has no bar counter of its own - but its beat counter is
+      // exact, so the bars are simply the beats over four.
+      d->barsElapsed  = stagelinq_beats_elapsed_public / 4u;
+      d->connected    = 1;
+      d->sourceId     = AR_SRC_STAGELINQ;
+      return true;
+    }
+  }
+  #endif
+
+  #if defined(USERMOD_ABLETON_LINK)
+  {
+    // Ableton Live's Link - the same numbers again, from a DAW rather than
+    // a deck.  It is LAST in the order of preference: the decks are better
+    // sources for a rig, because they publish the music's own grid, and
+    // Live is the one that is there when nothing else is.
+    extern volatile float    abletonlink_bpm_public;           // beats per minute (0 = unknown)
+    extern volatile uint8_t  abletonlink_beat_public;          // beat-in-bar 1..4, on the session's grid
+    extern volatile float    abletonlink_beat_progress_public; // 0..1 within the current beat
+    extern volatile bool     abletonlink_connected_public;     // true while a session is live
+    extern volatile uint32_t abletonlink_beats_elapsed_public;  // the phase, in beats
+
+    if (abletonlink_connected_public && abletonlink_bpm_public > 0.0f && abletonlink_beat_public != 0u) {
+      d->bpm          = abletonlink_bpm_public;
+      d->beatInBar    = abletonlink_beat_public;
+      d->beatProgress = abletonlink_beat_progress_public;
+      d->beatsElapsed = abletonlink_beats_elapsed_public;
+      // Link has no bar counter of its own - but its beat count is exact,
+      // so the bars are simply the beats over four.
+      d->barsElapsed  = abletonlink_beats_elapsed_public / 4u;
+      d->connected    = 1;
+      d->sourceId     = AR_SRC_ABLETON;
+      return true;
+    }
+  }
+  #endif
+
+  // Another board's beat, received over the network: after the decks and
+  // Ableton, so a deck this board hears itself wins. Between packets the phase
+  // runs on at the received tempo.
+  // A board that never received a beat compares one zero here and goes on.
+  const uint32_t at = arNetBeatAtMs;
+  if (at != 0u) {
+    const uint32_t now = arNetNowMs();
+    const float    bpm = arNetBeatBpm;
+    const uint8_t  bar = arNetBeatInBar;
+    if ((now - at) < AR_NET_BEAT_STALE_MS && bpm > 0.0f) {
+      const float    beats = arNetBeatProgress + (float)(now - at) * bpm / 60000.0f;
+      const uint32_t whole = (uint32_t)beats;
+      d->bpm          = bpm;
+      d->beatProgress = beats - (float)whole;
+      d->beatsElapsed = arNetBeatElapsed + whole;
+      d->beatInBar    = bar ? (uint8_t)(((bar - 1u + whole) % 4u) + 1u) : 0u;
+      d->barsElapsed  = d->beatsElapsed / 4u;
+      d->connected    = 1;
+      d->sourceId     = AR_SRC_NETWORK;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Apply a deck's beat to the answer.
+//
+// This is the deck's half of the arbitration, and it does not care WHICH
+// deck it is: a Pioneer over Pro DJ Link and a Denon over StageLinq both
+// say the same five things, and the board treats them the same way - the
+// deck's numbering is the real one, and the user's mark rotates it.
+static void arApplySourceBeat(ArBeatSource* b, const ArSourceBeat& src,
+                             bool haveTf, const ArTempoFrame& tf) {
+  b->bpm           = src.bpm;
+  b->beatInBar     = src.beatInBar;
+  b->beatProgress  = src.beatProgress;
+  b->live          = 1;
+  b->downbeatKnown = 1;      // a deck knows its own downbeat
+  b->fromProLink   = 1;
+  b->sourceId      = src.sourceId;
+  b->songPhrase    = haveTf ? (tf.songPhrase ? 1 : 0) : 0;
+
+  // THE MARK: the beat that is beat one.
+  //
+  // Two things can say where the bar starts, and they say the SAME
+  // thing: the user, marking a beat by ear, and the SONG's phrase - the
+  // chorus, the fill - which the deck knows and the board does not.
+  //
+  // The deck's beat one, two, three and four are still used - the deck
+  // is still the clock, and its tempo and its phase are its own - but
+  // the marked beat is the downbeat, so the deck's numbering is
+  // ROTATED to it.  That is the whole of the mark: an offset from the
+  // deck's packets, and nothing else.
+  //
+  // The counters that describe a BAR - the bar number and the
+  // sixteen-beat phrase - are counted from the mark as well, in
+  // arApplyHandoff(): the marked bar is bar zero, so the effect's cycle
+  // and its phrase restart on it.  Without that the mark was only a
+  // rotation of the beat number, and everything that counted on the bar
+  // carried on counting from wherever it had got to.
+  //
+  // THE PHRASE WINS when the user has asked for it: it knows the song,
+  // and the user asked for the song.
+  {
+    const bool wantPhrase = haveTf && tf.songPhrase != 0;
+    ArSongPhrase ph;
+    const bool havePhrase = wantPhrase && arCopySongPhrase(&ph) && ph.index >= 0;
+
+    if (havePhrase) {
+      // The phrase's START is the downbeat.
+      //
+      // The rotation needs no counting: the phrase's start beat says
+      // where in the bar it falls - the beat in the bar is (start - 1)
+      // mod 4 - and the deck's beat in the bar is exact.
+      b->markOn   = 1;
+      b->markBeat = (uint8_t)((ph.startBeat - 1u) & 3u);
+      // How far back the marked beat is: the beats since the phrase
+      // started.  The phrase's beats and the deck's count are the same
+      // numbering, so the difference is exact - even when the count
+      // itself is a second old.
+      b->markBack = (ph.currentBeat > ph.startBeat)
+                  ? (ph.currentBeat - ph.startBeat) : 0u;
+      // The mark's identity: the phrase's own generation, so a new
+      // phrase is a new mark and the counters are rebased on it.
+      b->markGen  = ph.generation | AR_MARK_GEN_PHRASE;
+      b->markAt   = ph.startBeat;
+      b->phraseOn   = 1;
+      b->phraseFill = ph.fill;
+      b->phraseKind = ph.kind;
+      b->phraseIndex = ph.index;
+      b->phraseIn   = b->markBack;
+    } else if (haveTf && tf.deckOverride != 0 && tf.deckSourceId == src.sourceId) {
+      // The user's own mark.  It is the beat sounding NOW, so nothing is
+      // behind it.
+      //
+      // It belongs to the deck it was taken ON: a mark made while the
+      // Denon was playing must not rotate the Pioneer's numbering, and the
+      // other way round.
+      b->markOn   = 1;
+      b->markBeat = tf.deckDownbeat;
+      b->markBack = 0;
+      b->markGen  = tf.deckElapsedAtMark;
+      b->markAt   = tf.deckElapsedAtMark;
+    }
+  }
+  const bool override = b->markOn != 0;
+  b->deckOverride = override ? 1 : 0;
+  if (override) {
+    b->beatInBar = (uint8_t)((((uint32_t)src.beatInBar - 1u + 4u
+                              - (uint32_t)b->markBeat) & 3u) + 1u);
+  }
+
+  // The BEAT COUNT: the deck's beat in the song.  With the override on
+  // it is counted from the MARK, so it restarts when the user marks
+  // the downbeat - the same thing the master's counter does, and the
+  // reason an effect that counts on this realigns with the mark.
+  //
+  // The count itself rides the deck's own stream, which a real deck sends
+  // about once a second: it jumps two or three beats at a time.  So it
+  // is not what anything counts on - the grid's own phase is - and it
+  // is here as the deck's own answer, for a reader that wants it.
+  //
+  // The deck's count is ONE-BASED: the count is 1 on the deck's first
+  // beat, and (count - 1) mod 4 is the beat in the bar.  The count
+  // rebased on the mark keeps that convention, so the marked beat is
+  // count 1.
+  uint32_t deckBeats = src.beatsElapsed;
+  if (override && src.beatsElapsed >= b->markAt) {
+    deckBeats = src.beatsElapsed - b->markAt + 1u;
+  }
+  b->beatCount = deckBeats;
+
+  arApplyHandoff(b);
+
+  // The THIRTY-TWO: the position in the eight-bar measure, on the SAME
+  // grid as the bar number and the sixteen-beat phrase.
+  //
+  // It is counted on the grid's phase instead of on the deck's count,
+  // which is exact: the bar number and the beat in the bar are both
+  // there already.
+  //
+  // And because the bar number is counted from the user's mark when
+  // the override is on, the thirty-two starts on the beat they marked
+  // - the same anchor as the bar and the phrase.
+  b->beatInMeasure32 = (uint8_t)((((b->barCount * 4u) +
+                                  (uint32_t)(b->beatInBar - 1u)) % 32u) + 1u);
+}
+
+// The beat source: a deck first, the estimator second.
 //
 // The two rules are the ones the beat-strobe effect has always used, moved
 // here so that there is only ONE of them. The effect and the web GUI both
@@ -393,64 +754,23 @@ ArBeatSource arGetBeatSource(bool ignoreProLink) {
   ArTempoFrame tf;
   const bool haveTf = arCopyTempo(&tf);
 
-  #if defined(USERMOD_PIONEER_PROLINK) || defined(USERMOD_PIONEER_PROLINK_V3)
-  // ProLink globals - file-scope volatile in usermods_list.cpp. The
-  // beatInMeasure sentinel 0 ("no packet yet") falls through, so there is
-  // no beat before the first CDJ hello.
-  extern volatile float   prolink_bpm_public;            // beats per minute (0 = unknown)
-  extern volatile uint8_t prolink_beat_public;           // beat-in-measure 1..4, in the SHIFTED grid
-  extern volatile float   prolink_beat_progress_public;  // 0..1 within the current beat
-  extern volatile bool    prolink_connected_public;      // true while following a master CDJ
-  extern volatile uint32_t prolink_beats_elapsed_public;   // the deck's beat in the song
+  // The FAKE FILLS setting: the board invents a fill for the sources that
+  // have no idea where the song's fills are.  It is asked for by the user,
+  // and the handoff below works out whether the bar we are in is one.
+  b.fakeFill = (haveTf && tf.fakeFill) ? 1 : 0;
 
-  if (!ignoreProLink && prolink_connected_public &&
-      prolink_bpm_public > 0.0f && prolink_beat_public != 0u) {
-    b.bpm           = prolink_bpm_public;
-    b.beatInBar     = prolink_beat_public;
-    b.beatProgress  = prolink_beat_progress_public;
-    b.live          = 1;
-    b.downbeatKnown = 1;      // a CDJ knows its own downbeat
-    b.fromProLink   = 1;
-
-    // THE USER'S OVERRIDE OF THE DECK'S NUMBERING.
-    //
-    // The deck's beat one, two, three and four are still used - the deck
-    // is still the clock, and its tempo and its phase are its own - but
-    // the beat the user marked by ear is the downbeat, so the deck's
-    // numbering is ROTATED to it.  That is the whole of the override: an
-    // offset from the deck's packets, and nothing else.
-    const bool override = haveTf && tf.deckOverride != 0;
-    b.deckOverride = override ? 1 : 0;
-    if (override) {
-      b.beatInBar = (uint8_t)((((uint32_t)prolink_beat_public - 1u + 4u
-                                - (uint32_t)tf.deckDownbeat) & 3u) + 1u);
+  // A DECK, if there is one.
+  //
+  // ignoreProLink is the DEBUG switch: it ignores the deck and answers from
+  // the estimator instead, so the two tempo models can be heard on the same
+  // wall.  It is the effect's "Ignore Pro Link" option, passed through.
+  if (!ignoreProLink) {
+    ArSourceBeat deck;
+    if (arGetSourceBeat(&deck)) {
+      arApplySourceBeat(&b, deck, haveTf, tf);
+      return b;
     }
-
-    // The BEAT COUNT: the deck's beat in the song.  With the override on
-    // it is counted from the MARK, so it restarts when the user marks
-    // the downbeat - the same thing the master's counter does, and the
-    // reason an effect that counts on this realigns with the mark.
-    uint32_t deckBeats = prolink_beats_elapsed_public;
-    if (override && tf.deckElapsedAtMark > 0u &&
-        prolink_beats_elapsed_public > tf.deckElapsedAtMark) {
-      deckBeats = prolink_beats_elapsed_public - tf.deckElapsedAtMark;
-    }
-    b.beatCount = deckBeats;
-
-    // The THIRTY-TWO: the deck's beat in the song, which we ASSUME is set
-    // to a measure start.  But the USER's mark of the downbeat overrides
-    // it: he has said by ear where the bar starts, and that beats the
-    // deck's numbering.  With the override on, the thirty-two is counted
-    // from the mark - the deck's beat count at the moment he marked it.
-    if (haveTf && tf.downbeatSet != 0 && !override) {
-      b.beatInMeasure32 = tf.beatInMeasure32;
-    } else if (deckBeats > 0u) {
-      b.beatInMeasure32 = (uint8_t)(((deckBeats - 1u) % 32u) + 1u);
-    }
-    arApplyHandoff(&b);
-    return b;
   }
-  #endif
 
   // The estimator.
   //
@@ -470,6 +790,28 @@ ArBeatSource arGetBeatSource(bool ignoreProLink) {
     // as good as the deck's.
     b.downbeatKnown = (tf.downbeatSet != 0) ? 1 : 0;
     b.downbeatSet   = tf.downbeatSet;
+    // THE USER'S MARK, with the estimator as the clock.
+    //
+    // With a deck, the mark is an OVERRIDE of the deck's numbering: the
+    // publish layer rotates the deck's beat in the bar onto the beat the
+    // user marked, and counts the bars from it.  With the estimator there
+    // is no deck to rotate - the estimator has ALREADY rotated its own
+    // numbering, so the beat that was sounding when the user marked it is
+    // beat one in arTempoBeatInBar() - so the only thing left to do is to
+    // say that the mark is there.
+    //
+    // Without this the mark was obeyed by the beat number and by the
+    // estimator's own counters, but NOT by the bar number - and the bar
+    // number is what the effects count on.  The mark used to be a rotation
+    // of the numbering and nothing else; this makes it what it is with a
+    // deck: the bar the user marked is bar zero, and the count runs from
+    // there.
+    if (tf.downbeatSet != 0) {
+      b.markOn   = 1;
+      b.markBeat = 0;      // the estimator's numbering is already the marked one
+      b.markBack = 0;      // the marked beat is the one sounding now
+      b.markGen  = tf.downbeatGen | AR_MARK_GEN_INTERNAL;
+    }
     // The master's BEAT COUNTER: it restarts when the user marks the
     // downbeat, so it is the number an effect counts on to stay with
     // the mark.
@@ -487,8 +829,7 @@ ArBeatSource arGetBeatSource(bool ignoreProLink) {
   return b;
 }
 
-void arResetTempo() {
-  ArPublishGuard guard;
+void arResetTempo() {  ArPublishGuard guard;
   // The handoff correction goes too: after a reset there is no grid to
   // be out of step with.
   arHandoffCorr  = 0.0f;
@@ -497,6 +838,14 @@ void arResetTempo() {
   arHandoffAcc   = 0.0f;
   arHandoffAccAt = 0;
   arHandoffBpm   = 0.0f;
+  // The mark's rebase goes too: after a reset there is no grid for the
+  // bar number to be counted on, and no mark to count from.
+  arHandoffDeckAtMark = 0.0f;
+  arHandoffMarkGen    = 0;
+  arHandoffMarkOn     = 0;
+  // The fake fill's roll goes with it: the next measure is a new one.
+  arFakeFillMeasure   = 0xFFFFFFFFFFFFFFFFull;
+  arFakeFillOn        = false;
   arTempoFrame.bpm = 0.0f;
   arTempoFrame.beatProgress = 0.0f;
   arTempoFrame.score = 0.0f;
@@ -505,6 +854,7 @@ void arResetTempo() {
   arTempoFrame.beatInMeasure = 0;
   arTempoFrame.downbeatKnown = 0;
   arTempoFrame.downbeatSet = 0;
+  arTempoFrame.downbeatGen = 0;
   arTempoFrame.downbeatT = 0.0f;
   arTempoFrame.beatCount = 0;
   arTempoFrame.refBpm = 0.0f;
@@ -516,4 +866,49 @@ void arResetTempo() {
   arTempoFrame.refSlips = 0;
   arTempoFrame.refOffset = 0;
   arTempoValid = false;
+}
+
+// ---------------------------------------------------------------------------
+// The published song phrase.
+//
+// One struct, copied under the lock like the others: a reader cannot see
+// half of it.  It is NOT a measurement - it is something a source KNOWS - so
+// there is no "live" flag for it: it is there or it is not.
+// ---------------------------------------------------------------------------
+static ArSongPhrase arPhrase = {};
+static bool arPhraseValid = false;
+
+void arPublishSongPhrase(const ArSongPhrase& p) {
+  ArPublishGuard guard;
+  arPhrase = p;
+  arPhraseValid = true;
+}
+
+bool arCopySongPhrase(ArSongPhrase* dest) {
+  ArPublishGuard guard;
+  if (!arPhraseValid) {
+    dest->index = -1;
+    dest->startBeat = 0;
+    dest->beatCount = 0;
+    dest->currentBeat = 0;
+    dest->kind = AR_PHRASE_NONE;
+    dest->fill = 0;
+    dest->name[0] = '\0';
+    dest->generation = 0;
+    return false;
+  }
+  *dest = arPhrase;
+  return true;
+}
+
+bool arSongPhraseUsable(void) {
+  ArPublishGuard guard;
+  return arPhraseValid;
+}
+
+void arResetSongPhrase(void) {
+  ArPublishGuard guard;
+  arPhrase = ArSongPhrase();
+  arPhrase.index = -1;
+  arPhraseValid = false;
 }
