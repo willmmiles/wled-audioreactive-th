@@ -322,13 +322,15 @@ window.tempoCorrect = tempoCorrect;
 window.tempoSongPhrase = tempoSongPhrase;
 window.tempoFakeFill = tempoFakeFill;
 
-// The panel goes at the top of the Effects tab (troyhacks put it in the title bar, which has no slot).
+// The panel goes in the title bar, as in troyhacks' page: after the brightness and before the live
+// view, which is the order on a narrow page.  ar_tempo.css moves it left of the brightness on a wide one.
 // It shows while the board says the tempo tracker runs, or while tempo frames arrive: a board that
 // follows another board's beat sends them without running a tracker.
 var PANEL_HOLD_MS = 3000;
 var tempoOn = false;
-var panel = WLED.slot('effects', {top: true});
-panel.appendChild(WLED.tpl('panel'));
+var panel = WLED.tpl('panel').firstElementChild;
+var liveview = gId('liveview');
+liveview.parentNode.insertBefore(panel, liveview);
 function panelShow()
 {
 	var fed = tempoAt > 0 && performance.now() - tempoAt < PANEL_HOLD_MS;
@@ -336,6 +338,9 @@ function panelShow()
 }
 panelShow();
 setInterval(panelShow, 1000);
+// The core's size() measures the title bar to place the content below it, but only runs when the window
+// or the live view changes.  The panel coming, going or wrapping changes the bar's height too.
+if (window.ResizeObserver) new ResizeObserver(function () { size(); }).observe(gId('top'));
 WLED.onMessage('tempo', function (t) { tempoUpdate(t); panelShow(); });
 WLED.on('state', function (s) {
 	var ar = s && s.AudioReactive;
